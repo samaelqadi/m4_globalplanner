@@ -5,8 +5,8 @@ Only the complete holdout batch is included: seeds 9000–9059, 3 cost profiles,
 Reproduce from this directory:
 
 ```sh
-g++ -O2 -std=c++17 compare.cpp -o baseline
-g++ -O2 -std=c++17 -DCANDIDATE compare.cpp -o candidate
+g++ -O2 -std=c++17 -DCHECK_REFERENCE compare.cpp -o baseline
+g++ -O2 -std=c++17 -DCANDIDATE -DCHECK_REFERENCE compare.cpp -o candidate
 ./baseline 9000 60 0 > base_9000_0.csv
 ./baseline 9000 60 1 > base_9000_1.csv
 ./candidate 9000 60 0 > candidate_9000_0.csv

@@ -1,0 +1,2 @@
+seed,scale,width,height,floors,rooms,windows,obstacle_cells,gaps,step_cells,stairs,bypass_edges,reachable,reachable_relevant,reachable_irrelevant,unreachable_free,edges,lower_bound,dynamic_pairs,oneway_removed
+83017,0,24,22,2,25,11,71,5,9,3,28,660,654,6,4,2086,6298,24,34

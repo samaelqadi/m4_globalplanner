@@ -1,0 +1,9 @@
+seed,policy,cost,distance,steps,repeat_cost,repeat_steps,flight_count,flight_cost,flight_distance,irrelevant_entry_cost,visited,relevant_visited,irrelevant_visited,success,invalid,stall,cycles,max_decision_cycles,edge_checks,vertex_checks,queue_ops,scores,resets,relaxations,visit_ops,function_entries,work_proxy,searches,cache_hits,remap_decisions,peak_heap_bytes,allocation_count,allocated_bytes,reverse_cost,reverse_steps,avoidable_flights,avoidable_flight_cost,p95_cycles,p99_cycles,init_cycles,teardown_cycles
+83017,0,11013,1002,983,419,45,17,540,36,86,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2313,207,0,0,,,,
+83017,1,10934,996,982,1046,102,11,357,25,86,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1440,128,0,0,,,,
+83017,2,10934,996,982,1046,102,11,357,25,86,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1440,128,0,0,,,,
+83017,3,10901,992,982,1122,106,7,236,17,86,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1449,135,0,0,,,,
+83017,4,11022,1008,994,1049,104,11,366,25,74,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1512,137,0,0,,,,
+83017,5,12940,1208,1206,2012,203,1,39,3,74,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3181,296,0,0,,,,
+83017,6,12195,1080,1068,967,94,10,312,22,75,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2572,237,0,0,,,,
+83017,7,11751,1059,1044,1213,113,11,389,26,85,660,654,6,1,0,0,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2084,191,0,0,,,,

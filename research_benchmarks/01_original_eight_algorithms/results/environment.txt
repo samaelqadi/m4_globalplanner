@@ -1,0 +1,11 @@
+g++ (Debian 14.2.0-19) 14.2.0
+x86_64
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+PMU devices:
+breakpoint
+msr
+software
+perf_event_paranoid:
+2

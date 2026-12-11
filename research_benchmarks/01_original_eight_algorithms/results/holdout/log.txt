@@ -1,0 +1,25 @@
+PMU: disabled in operation-count build; use NO_WORK cycle build
+map 1/24 nodes=228
+map 2/24 nodes=454
+map 3/24 nodes=2113
+map 4/24 nodes=3007
+map 5/24 nodes=319
+map 6/24 nodes=427
+map 7/24 nodes=1231
+map 8/24 nodes=2619
+map 9/24 nodes=287
+map 10/24 nodes=441
+map 11/24 nodes=1264
+map 12/24 nodes=1942
+map 13/24 nodes=334
+map 14/24 nodes=812
+map 15/24 nodes=2111
+map 16/24 nodes=1864
+map 17/24 nodes=624
+map 18/24 nodes=919
+map 19/24 nodes=1259
+map 20/24 nodes=2042
+map 21/24 nodes=618
+map 22/24 nodes=922
+map 23/24 nodes=1394
+map 24/24 nodes=2729

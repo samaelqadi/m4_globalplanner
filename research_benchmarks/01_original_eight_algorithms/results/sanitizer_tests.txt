@@ -1,0 +1,4 @@
+120 randomized directed graphs: all-source distances verified vs Floyd-Warshall; 960 complete open-walk policy tests plus 960 gradually revealed tiny-graph runs against exact finite-state oracle
+8 policies: disconnected target, reopening, smaller replacement graph, no fixed end; cached route invalidation passed
+40 independent floorplans: 167456 feasible directed edges, 5996 flight edges, obstacle bypass cost checked with independent bounded Bellman-Ford
+ALL TESTS PASSED

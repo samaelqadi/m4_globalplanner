@@ -1,0 +1,3 @@
+#include <iostream>
+#include "threshold.hpp"
+int main(){using namespace m4;Adj a={{{1,1,0,1},{2,2,0,1}},{},{{1,2,0,1},{0,2,0,1}}};threshold_num=1;threshold_den=1;Planner p;if(!p.install(0,a,0,Identity::continuous))return 1;auto d=p.next();if(d.status!=Status::MOVE||d.path[0].to!=2||d.path_weight!=2)return 2;std::cout<<"T=1, cheapest route=1, selected route=2 (intentional existing sink safeguard)\n";if(!p.acknowledge(0,d.ticket,Execution::arrived,2))return 3;d=p.next();if(d.status!=Status::MOVE||d.path[0].to!=1||!p.acknowledge(0,d.ticket,Execution::arrived,1)||p.visited_nodes()!=3)return 4;std::cout<<"All three nodes visited\n";}

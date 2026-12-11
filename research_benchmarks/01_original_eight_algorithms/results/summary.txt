@@ -1,0 +1,9 @@
+84 paired scenarios, 672 missions
+Weighted DFS 84 cost=1.0333x work proxy=0.6172x hardware cycles=N/A
+Nearest Neighbor 84 cost=1.0000x work proxy=1.0000x hardware cycles=N/A
+Hybrid Weighted DFS-NN 84 cost=1.0000x work proxy=0.6546x hardware cycles=N/A
+Backtracking-aware 84 cost=0.9932x work proxy=3.5288x hardware cycles=N/A
+Blocking-inspired 84 cost=1.0110x work proxy=3.4335x hardware cycles=N/A
+Hierarchical DFS-inspired 84 cost=1.2262x work proxy=2.3379x hardware cycles=N/A
+Limited lookahead 84 cost=1.1404x work proxy=17.5026x hardware cycles=N/A
+Receding horizon 84 cost=1.0774x work proxy=17.7876x hardware cycles=N/A

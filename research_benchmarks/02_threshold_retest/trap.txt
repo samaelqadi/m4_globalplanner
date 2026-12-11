@@ -1,0 +1,2 @@
+T=1, cheapest route=1, selected route=2 (intentional existing sink safeguard)
+All three nodes visited

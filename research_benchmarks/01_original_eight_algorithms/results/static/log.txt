@@ -1,0 +1,13 @@
+PMU: disabled in operation-count build; use NO_WORK cycle build
+map 1/12 nodes=660
+map 2/12 nodes=425
+map 3/12 nodes=1929
+map 4/12 nodes=1901
+map 5/12 nodes=269
+map 6/12 nodes=889
+map 7/12 nodes=2008
+map 8/12 nodes=2787
+map 9/12 nodes=276
+map 10/12 nodes=984
+map 11/12 nodes=1973
+map 12/12 nodes=1721
