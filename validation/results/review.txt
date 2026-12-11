@@ -1,0 +1,1 @@
+Passed sink witnesses and limits, failed slots and threshold, verified installs, settlement, continuous shrink and exact weights.
