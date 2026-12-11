@@ -1,180 +1,72 @@
-#ifdef BOUNDARY
-#include "boundary.hpp"
-#else
 #include "../m4_global_planner.hpp"
-#endif
-#include <climits>
 #include <iostream>
+#include <random>
 #include <stdexcept>
-#include <string>
 using namespace m4;
-#define CHECK(condition) do { if(!(condition)) throw std::runtime_error(std::string(__func__)+":"+std::to_string(__LINE__)+": " #condition); } while(false)
-constexpr auto stable=Identity::continuous;
-constexpr auto moved=Execution::arrived;
-constexpr auto stayed=Execution::did_not_move;
-Edge edge(int v,int w=1,int mode=0) {return {v,w,mode,1};}
-void move_to(Planner& p,int dest) {
-    auto d=p.next(); CHECK(d.status==Status::MOVE && d.path[0].to==dest);
-    CHECK(p.acknowledge(*d.revision,d.ticket,moved,dest));
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string(__func__)+":"+std::to_string(__LINE__)+": " #x); } while(0)
+Node node(NodeId id, Mobility m=Mobility::GROUND) { return {id,{double(id),0,0,0,m},{}}; }
+Edge edge(EdgeId id,NodeId to,double w,Primitive p=Primitive::CRAWL_FORWARD,Revision r=1) { return {id,to,w,p,r,0}; }
+WeightedGraph graph(std::initializer_list<NodeId> ids) {
+    WeightedGraph g; g.schema_version="1";g.graph_id="mission-1";g.graph_version=1;g.coordinate_frame="fixed";
+    g.state.graph_id=g.graph_id;g.state.graph_version=1;g.state.state_sequence=1;
+    if(ids.size())g.state.confirmed_current_node_id=*ids.begin();
+    for(auto id:ids)g.nodes.push_back(node(id));
+    return g;
 }
-void invalid_and_completion() {
-    Planner p;Adj g;CHECK(p.next().status==Status::WAIT_GRAPH);
-    CHECK(!p.install(0,g,0,stable));CHECK(p.next().status==Status::INVALID_INPUT);
-    g.resize(2);g[1]={edge(2)};CHECK(!p.install(1,g,0,stable));
-    g[1]={edge(1,0)};CHECK(!p.install(1,g,0,stable));g[1]={edge(1,-1)};
-    CHECK(!p.install(1,g,0,stable));g[1].clear();
-    CHECK(!p.install(1,g,-1,stable));CHECK(!p.install(1,g,0,stable,{2}));
-    CHECK(!p.install(1,g,0,static_cast<Identity>(123)));
-    CHECK(p.install(1,g,0,stable));CHECK(!p.confirm_complete(1));
-    CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
-    CHECK(p.expect(2));g.resize(1);CHECK(p.install(2,g,0,stable));
-    CHECK(p.absent_unvisited()==1);CHECK(p.next().status==Status::UNRESOLVED);
-    CHECK(!p.confirm_complete(1));CHECK(p.next().status==Status::UNRESOLVED);
-    CHECK(p.confirm_complete(2));CHECK(p.next().status==Status::COMPLETE);
-    CHECK(p.expect(3));g.resize(2);g[0]={edge(1)};CHECK(p.install(3,g,0,stable));
-    CHECK(!p.confirm_complete(3));move_to(p,1);CHECK(p.next().status==Status::UNRESOLVED);
+Command issue(Planner& p) { auto d=p.next();CHECK(d.status==Status::MOVE&&d.command);CHECK(!d.command->movements.empty());return *d.command; }
+void report(WeightedGraph& g,const Command& c,std::optional<NodeId> v,Execution e=Execution::SUCCEEDED) {
+    ++g.state.state_sequence;g.state.graph_version=g.graph_version;g.state.execution_id=c.execution_id;
+    g.state.edge_id=c.movements.front().edge_id;g.state.edge_revision=c.movements.front().edge_revision;g.state.execution_status=e;g.state.confirmed_current_node_id=v;
 }
-void tickets_and_replacement() {
-    Planner p;Adj g{{edge(1,3),edge(1,3),edge(1,4)},{}};
-    CHECK(p.install(12,g,0,stable));auto first=p.next(); CHECK(first.path[0].slot==0);
-    CHECK(!p.confirm_complete(12)); auto replay=p.next();CHECK(replay.ticket==first.ticket && replay.path==first.path);
-    CHECK(!p.acknowledge(11,first.ticket,moved,1));CHECK(!p.acknowledge(12,first.ticket+1,moved,1));
-    CHECK(!p.acknowledge(12,first.ticket,moved,0));CHECK(p.next().status==Status::INVALID_INPUT);
-    CHECK(p.acknowledge(12,first.ticket,stayed,0));CHECK(p.history().empty() && !p.was_visited(1));
-    for(std::size_t i=1;i<3;++i) {
-        auto d=p.next(); CHECK(d.path[0].slot==i);CHECK(!p.acknowledge(12,first.ticket,moved,1));
-        CHECK(p.acknowledge(12,d.ticket,stayed,0));CHECK(!p.acknowledge(12,d.ticket,stayed,0));
-    }
-    CHECK(p.next().status==Status::NO_REACHABLE_TARGET && p.active_candidates()==1);
-    CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
-    Adj replacement=g; CHECK(p.install(13,replacement,0,stable));auto d=p.next();
-    CHECK(!p.install(14,g,1,stable));CHECK(p.next().status==Status::WAIT_GRAPH);
-    CHECK(!p.install(13,replacement,0,stable));CHECK(!p.acknowledge(14,d.ticket,moved,1));
-    CHECK(p.acknowledge(13,d.ticket,moved,1));CHECK(p.install(14,g,1,stable));
-    CHECK(p.history().size()==1 && p.total_weight()==3 && p.visited_nodes()==2);
-    CHECK(!p.acknowledge(13,d.ticket,moved,1));CHECK(!p.expect(13));
-    CHECK(!p.install(14,replacement,1,stable));CHECK(p.next().status==Status::INVALID_INPUT);
-    CHECK(p.install(15,replacement,0,Identity::new_namespace));
-    CHECK(p.start()==0 && p.visited_nodes()==1 && !p.was_visited(1) && p.history().empty() && p.total_weight()==3);
+void settle(Planner& p,WeightedGraph& g,const Command& c,std::optional<NodeId> v,Execution e=Execution::SUCCEEDED) {report(g,c,v,e);CHECK(p.install(g));}
+const Edge& lookup(const WeightedGraph& g,NodeId from,EdgeRef ref) {
+    for(const auto& n:g.nodes) if(n.id==from)for(const auto& e:n.outgoing)if(e.id==ref.edge_id&&e.edge_revision==ref.edge_revision)return e;
+    throw std::runtime_error("edge missing");
 }
-void shortcut_and_limits() {
-    Planner p;Adj g{{edge(1,2)},{edge(2,2)},{edge(1,2)},{}};
-    CHECK(p.install(0,g,0,stable));move_to(p,1);move_to(p,2);
-    CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
-    CHECK(p.expect(1));g[1].push_back(edge(3,INT_MAX));
-    CHECK(p.install(1,g,2,stable));auto d=p.next();
-    CHECK(d.length==2 && d.path_weight==static_cast<Cost>(INT_MAX)+2 && d.path[1].slot==1);
-    CHECK(p.acknowledge(1,d.ticket,stayed,2));CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
-    CHECK(p.expect(2));g[2].push_back(edge(3,INT_MAX));g[1].pop_back();
-    CHECK(p.install(2,g,2,stable));auto fresh=p.next();
-    CHECK(fresh.length==1 && fresh.path_weight==INT_MAX);move_to(p,3);
-    CHECK(p.total_weight()==static_cast<Cost>(INT_MAX)+4);
-    CHECK(p.expect(3));g[0]={edge(2,1)};g[2]={edge(3,INT_MAX)};CHECK(p.install(3,g,0,Identity::new_namespace));
-    CHECK(!p.was_visited(3));move_to(p,2);move_to(p,3);
-    CHECK(p.next().status==Status::NO_REACHABLE_TARGET && p.active_candidates()==1);
+void primitives_and_ids(){
+    const NodeId hi=std::numeric_limits<NodeId>::max();Planner p;auto g=graph({hi,10,20,30,40,50});
+    g.nodes[1].pose=g.nodes[0].pose;g.nodes[1].pose.yaw_rad=1.0; // heading-specific node
+    g.nodes[0].outgoing={edge(hi,10,.5),edge(1,10,.9,Primitive::CRAWL_BACKWARD)};
+    g.nodes[1].outgoing={edge(2,20,0,Primitive::CRAWL_BACKWARD)};g.nodes[2].outgoing={edge(3,30,2,Primitive::TAKEOFF)};
+    g.nodes[3].pose.mobility_mode=Mobility::AIR;g.nodes[4].pose.mobility_mode=Mobility::AIR;
+    g.nodes[3].outgoing={edge(4,40,3,Primitive::FLY)};g.nodes[4].outgoing={edge(5,50,1,Primitive::LAND)};
+    CHECK(p.install(g));auto c=issue(p);CHECK(c.movements[0].edge_id==hi&&c.graph_id==g.graph_id);CHECK(p.next().status==Status::WAIT_EXECUTION);
+    settle(p,g,c,10);CHECK(p.was_visited(hi)&&p.was_visited(10));
+    for(NodeId v:{20,30,40,50}){c=issue(p);settle(p,g,c,v);}CHECK(p.next().status==Status::UNRESOLVED);CHECK(p.history().size()==5);CHECK(*p.total_weight()==6.5);
 }
-void evidence_and_routes() {
-    Planner p;Adj g{{edge(1),edge(2,4)},{edge(3)},{},{edge(2)}};
-    CHECK(p.install(0,g,0,stable,{1,1,3}));CHECK(p.active_candidates()==1);
-    auto d=p.next();CHECK(d.length==3 && d.path[0].to==1 && d.path_weight==3);
-    move_to(p,1);CHECK(p.active_candidates()==1);
-    auto cached=p.next();CHECK(cached.length==2 && cached.path[0].to==3);
-    CHECK(p.expect(1));CHECK(p.acknowledge(0,cached.ticket,stayed,1));
-    g[1]={edge(2,1),edge(3,9)};g[3].clear();CHECK(p.install(1,g,1,stable));move_to(p,2);
-    CHECK(p.next().status==Status::NO_REACHABLE_TARGET && !p.was_visited(3));
-    CHECK(!p.confirm_complete(1));
+void zero_cycles(){Planner p;auto g=graph({10,20,30,40,50});g.nodes[0].outgoing={edge(1,20,0),edge(2,50,4)};g.nodes[1].outgoing={edge(3,10,0),edge(4,30,0)};g.nodes[2].outgoing={edge(5,20,0),edge(6,40,.25)};g.nodes[3].outgoing={edge(7,10,.25)};CHECK(p.install(g));for(NodeId v:{20,30,40}){auto c=issue(p);settle(p,g,c,v);}auto c=issue(p);CHECK(c.movements.size()==2&&c.movements[0].edge_id==7&&c.movements[1].edge_id==2);settle(p,g,c,10);c=issue(p);CHECK(c.movements.size()==1);settle(p,g,c,50);CHECK(p.next().status==Status::UNRESOLVED);}
+void revisions(){Planner p;auto g=graph({10,20,30});g.nodes[0].outgoing={edge(1,20,1),edge(2,30,2)};g.nodes[1].outgoing={edge(3,30,2)};CHECK(p.install(g));auto c=issue(p);
+    auto h=g;h.graph_version=2;h.nodes[1].outgoing[0].weight=.1;h.nodes[1].outgoing[0].edge_revision=2;std::swap(h.nodes[1],h.nodes[2]);CHECK(p.install(h));CHECK(p.next().status==Status::WAIT_EXECUTION);
+    settle(p,h,c,20);CHECK(p.was_visited(20));c=issue(p);CHECK(c.movements[0].edge_id==3&&c.movements[0].edge_revision==2);settle(p,h,c,30);CHECK(p.next().status==Status::UNRESOLVED);CHECK(p.history().size()==2);
 }
-void conflicting_evidence() {
-    for(int kind=0;kind<4;++kind) {
-        Planner p;Adj g{{edge(1)},{}};
-        CHECK(p.install(1,g,0,stable,{1,1}));CHECK(p.install(1,g,0,stable,{1}));
-        bool ok=kind==0?p.install(1,g,0,stable):kind==1?p.install(1,g,99,stable,{1}):
-            kind==2?p.install(1,g,0,Identity::new_namespace,{1}):p.install(1,g,0,stable,{77});
-        CHECK(!ok);CHECK(!p.confirm_complete(1));CHECK(p.next().status==Status::INVALID_INPUT);
-        CHECK(p.install(2,g,0,stable));move_to(p,1);
-    }
+void cancellation_and_reanchor(){Planner p;auto g=graph({10,20,30});g.nodes[0].outgoing={edge(1,20,1),edge(2,30,2)};CHECK(p.install(g));auto c=issue(p);report(g,c,std::nullopt,Execution::IN_PROGRESS);CHECK(p.install(g));CHECK(p.next().status==Status::WAIT_EXECUTION);
+    auto h=g;h.graph_version=2;h.nodes[0].outgoing.erase(h.nodes[0].outgoing.begin());CHECK(p.install(h));auto d=p.next();CHECK(d.status==Status::CANCEL&&d.cancellation->edge.edge_id==1&&d.cancellation->execution_id==c.execution_id);CHECK(p.next().status==Status::CANCEL);
+    settle(p,h,c,std::nullopt,Execution::STOPPED_EARLY);CHECK(!p.was_visited(20)&&p.history().empty());CHECK(p.next().status==Status::WAIT_GRAPH);
+    auto j=h;j.graph_version=3;j.nodes.push_back(node(99));j.nodes.back().outgoing={edge(9,30,.1)};j.state.confirmed_current_node_id=99;++j.state.state_sequence;j.state.graph_version=3;CHECK(p.install(j));CHECK(p.was_visited(99));c=issue(p);CHECK(c.movements[0].edge_id==9);settle(p,j,c,30);CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
 }
-void threshold_and_ties() {
-    for(int w:{4,5,6,7}) {
-        Planner p;Adj g{{edge(1,4),edge(2,w)},{edge(3,1)},{},{}};
-        CHECK(p.install(1,g,0,stable,{1}));auto d=p.next();
-        CHECK(d.path[d.length-1].to==(w<=5?2:3));CHECK(d.path_weight==static_cast<Cost>(std::min(w,5)));
-    }
-    Planner p;Adj g{{edge(3,4),edge(2,4),edge(2,4)}, {},{},{}};
-    CHECK(p.install(0,g,0,stable)); CHECK(p.next().path[0].slot==1);
-    Planner q;Adj tied{{edge(1),edge(4,2)}, {edge(3),edge(2)}, {},{},{}};
-    CHECK(q.install(0,tied,0,stable,{1}));auto d=q.next();CHECK(d.length==2 && d.path[1].to==2);
+void changed_edge_and_failure(){Planner p;auto g=graph({1,2,3});g.nodes[0].outgoing={edge(1,2,0),edge(2,3,1)};CHECK(p.install(g));auto c=issue(p);auto h=g;h.graph_version=2;h.nodes[0].outgoing[0].edge_revision=2;CHECK(p.install(h));CHECK(p.next().status==Status::CANCEL);settle(p,h,c,1,Execution::CANCELLED);c=issue(p);CHECK(c.movements[0].edge_id==1&&c.movements[0].edge_revision==2);settle(p,h,c,1,Execution::FAILED);c=issue(p);CHECK(c.movements[0].edge_id==2);settle(p,h,c,3);CHECK(!p.was_visited(2));}
+void reset_fence(){Planner p;auto g=graph({10,20});g.nodes[0].outgoing={edge(1,20,1)};CHECK(p.install(g));auto c=issue(p);auto h=graph({30,40});h.graph_id=h.state.graph_id="mission-2";h.nodes[0].outgoing={edge(2,40,1)};CHECK(!p.install(h));CHECK(p.next().status==Status::CANCEL);report(g,c,10,Execution::CANCELLED);CHECK(!p.install(g));CHECK(p.next().status==Status::WAIT_GRAPH);CHECK(p.install(h));CHECK(!p.was_visited(10));CHECK(issue(p).movements[0].edge_id==2);}
+void confirmation_integrity(){Planner p;auto g=graph({1,2});g.nodes[0].outgoing={edge(1,2,1)};CHECK(p.install(g));auto c=issue(p);auto h=g;report(h,c,2);h.state.edge_revision=99;CHECK(!p.install(h));CHECK(p.history().empty());CHECK(p.next().status==Status::CANCEL);report(g,c,2);CHECK(p.install(g));CHECK(p.history().size()==1&&p.was_visited(2));CHECK(p.install(g));CHECK(p.history().size()==1);CHECK(p.next().status==Status::UNRESOLVED);g.verified_complete_revision=g.graph_version;CHECK(p.install(g));CHECK(p.next().status==Status::COMPLETE);}
+void validation_overflow(){for(double invalid:{-1.,std::numeric_limits<double>::infinity(),std::numeric_limits<double>::quiet_NaN()}){Planner p;auto g=graph({1,2});g.nodes[0].outgoing={edge(1,2,invalid)};CHECK(!p.install(g));CHECK(p.next().status==Status::INVALID_INPUT);} {Planner p;auto g=graph({1,2});g.state.confirmed_current_node_id.reset();CHECK(p.install(g));CHECK(p.next().status==Status::WAIT_GRAPH);} {Planner p;auto g=graph({1,2});g.nodes[0].outgoing={edge(1,2,0),edge(1,2,1)};CHECK(!p.install(g));} {Planner p;auto g=graph({1,2,3});double max=std::numeric_limits<double>::max();g.nodes[0].outgoing={edge(1,2,max)};g.nodes[1].outgoing={edge(2,1,max)};CHECK(p.install(g));auto c=issue(p);settle(p,g,c,2);auto h=g;h.graph_version=2;h.nodes[0].outgoing.push_back(edge(3,3,1));CHECK(p.install(h));CHECK(p.next().status==Status::COST_OVERFLOW);}}
+void trap(){Planner p;auto g=graph({10,20,30});g.nodes[0].outgoing={edge(1,20,0),edge(2,30,.5)};g.nodes[2].outgoing={edge(3,20,.5)};CHECK(p.install(g));auto c=issue(p);CHECK(c.movements[0].edge_id==2);settle(p,g,c,30);c=issue(p);settle(p,g,c,20);CHECK(p.next().status==Status::UNRESOLVED);}
+// Independent oracle: transitive closure, then component weights and DAG DP.
+std::vector<int> attainable(const WeightedGraph& g,const Planner& p){
+    int n=int(g.nodes.size());std::vector<std::vector<bool>> reach(n,std::vector<bool>(n));
+    for(int i=0;i<n;++i){reach[i][i]=true;for(auto&e:g.nodes[i].outgoing)reach[i][e.to]=true;}
+    for(int k=0;k<n;++k)for(int i=0;i<n;++i)if(reach[i][k])for(int j=0;j<n;++j)if(reach[k][j])reach[i][j]=true;
+    std::vector<int> comp(n,-1),count;
+    for(int i=0;i<n;++i)if(comp[i]<0){int c=int(count.size());count.push_back(0);for(int j=i;j<n;++j)if(reach[i][j]&&reach[j][i]){comp[j]=c;if(!p.was_visited(j))++count[c];}}
+    std::vector<int> best=count;for(int pass=0;pass<n;++pass)for(int i=0;i<n;++i)for(auto&e:g.nodes[i].outgoing)if(comp[i]!=comp[e.to])best[comp[i]]=std::max(best[comp[i]],count[comp[i]]+best[comp[e.to]]);
+    std::vector<int> out(n);for(int i=0;i<n;++i)out[i]=best[comp[i]];return out;
 }
-void executor_fence() {
-    Planner p;Adj g{{edge(1)},{}},replacement=g;
-    CHECK(p.install(10,g,0,stable));auto old=p.next();
-    struct Packet {Revision revision;uint64_t ticket;int from,to;};
-    Packet delayed{*old.revision,old.ticket,old.path[0].from,old.path[0].to};
-    Revision active=11;uint64_t executed=0;int current=0;
-    auto dispatch=[&](Packet packet) {
-        if(packet.revision!=active || packet.ticket<=executed || packet.from!=current) return false;
-        executed=packet.ticket;current=packet.to;return true;
-    };
-    CHECK(p.expect(active));CHECK(!dispatch(delayed));CHECK(!p.install(active,replacement,0,stable));
-    CHECK(p.acknowledge(10,old.ticket,stayed,current));CHECK(p.install(active,replacement,current,stable));
-    auto now=p.next();Packet pkt{*now.revision,now.ticket,now.path[0].from,now.path[0].to};
-    CHECK(dispatch(pkt));CHECK(!dispatch(pkt));CHECK(!dispatch(delayed));
-    CHECK(p.acknowledge(active,now.ticket,moved,current));CHECK(p.history().size()==1);
+int brute(const WeightedGraph& g,int start,unsigned mask){
+    const unsigned n=g.nodes.size();std::vector<bool> seen((1u<<n)*n);std::vector<std::pair<int,unsigned>> q{{start,mask}};seen[mask*n+start]=true;int best=0;
+    for(std::size_t i=0;i<q.size();++i){auto [u,m]=q[i];best=std::max(best,__builtin_popcount(m));for(auto&e:g.nodes[u].outgoing){unsigned nm=m|(1u<<e.to);if(!seen[nm*n+e.to]){seen[nm*n+e.to]=true;q.push_back({int(e.to),nm});}}}return best;
 }
-void large_sparse() {
-    constexpr int n=100000;Adj g(n);
-    for(int i=0;i+1<n;++i) g[i].push_back(edge(i+1,INT_MAX));
-    std::vector<int> transit; for(int i=1;i<n-1;++i) transit.push_back(i);
-    Planner p;CHECK(p.install(0,g,0,stable,transit));auto d=p.next();
-    CHECK(d.length==static_cast<std::size_t>(n-1) && d.path_weight==static_cast<Cost>(INT_MAX)*(n-1));
-    for(int i=0;i<n-1;++i) {CHECK(g[i][0].to==i+1 && g[i][0].w==INT_MAX);move_to(p,i+1);}
-    CHECK(p.next().status==Status::UNRESOLVED && p.history().size()==n-1 && p.visited_nodes()==n);
-}
-#ifdef BOUNDARY
-namespace m4 {
-struct BoundaryProbe {
-    static void run() {
-        Adj g{{edge(1,3)},{}};
-        for(int mode=0;mode<3;++mode) {
-            Planner p;CHECK(p.install(UINT64_MAX,g,0,stable));CHECK(!p.expect(0));
-            if(mode==0) p.ticket_=UINT64_MAX;
-            if(mode==1) p.total_=UINT64_MAX-2;
-            if(mode<2) {CHECK(p.next().status==Status::INVALID_INPUT);CHECK(!p.pending_);}
-            else {p.total_=UINT64_MAX-3;p.ticket_=UINT64_MAX-1;move_to(p,1);CHECK(p.total_==UINT64_MAX);}
-        }
-        Planner p;Adj cross{{edge(1)},{edge(2)},{}};
-        CHECK(p.install(1,cross,0,stable,{1}));p.epoch_=UINT64_MAX;
-        CHECK(p.next().length==2 && p.epoch_==1);
-        // T=1: equal minimum uses the local shortcut, above minimum searches.
-        for(int w:{4,5,6,7,INT_MAX}) {
-            Planner t;Adj a{{edge(1,4),edge(2,w)},{edge(3,1)},{},{}};
-            CHECK(t.install(0,a,0,stable,{1}));auto choice=t.next();
-            CHECK(choice.status==Status::MOVE && choice.path_weight==static_cast<Cost>(std::min(w,5)));
-            CHECK(t.epoch_==static_cast<std::uint64_t>(w!=4));
-        }
-        // Failed cheap slot must not prevent an equal-minimum direct shortcut.
-        Planner f;Adj failed{{edge(1,1),edge(2,4),edge(3,4)},{},{},{edge(4,1)},{}};
-        CHECK(f.install(0,failed,0,stable,{3}));auto first=f.next();
-        CHECK(first.path[0].to==1 && f.acknowledge(0,first.ticket,stayed,0));
-        auto second=f.next();CHECK(second.path[0].to==2 && second.path_weight==4 && f.epoch_==0);
-        Planner q;Adj fork{{edge(1),edge(2,2)},{},{edge(1,2)}};
-        CHECK(q.install(0,fork,0,stable));q.total_=UINT64_MAX-2;move_to(q,1);
-        CHECK(q.total_==UINT64_MAX-1 && q.next().status==Status::NO_REACHABLE_TARGET);
-    }
-};
-}
-#endif
-int main() {
-    int failures=0;
-    auto test=[&](const char* name,void(*f)()) {try {f();std::cout<<name<<",pass\n";}
-        catch(const std::exception& e){++failures;std::cout<<name<<",fail,"<<e.what()<<'\n';}};
-    std::cout<<"case,result\n";
-    test("invalid_completion",invalid_and_completion);test("tickets",tickets_and_replacement);
-    test("shortcut_limits",shortcut_and_limits);test("evidence_routes",evidence_and_routes);
-    test("threshold_and_ties",threshold_and_ties);test("executor_fence",executor_fence);
-    test("conflicting_evidence",conflicting_evidence);test("large_sparse",large_sparse);
-#ifdef BOUNDARY
-    test("numeric_boundaries",BoundaryProbe::run);
-#endif
-    return failures!=0;
-}
+void randomized(){std::mt19937_64 rng(61417);std::size_t decisions=0,exact=0;for(int trial=0;trial<2500;++trial){auto g=graph({});const int n=trial<500?4+int(rng()%7):4+int(rng()%17);g.state.confirmed_current_node_id=0;for(int i=0;i<n;++i)g.nodes.push_back(node(i));EdgeId id=1;for(int i=0;i<n;++i)for(int j=0;j<n;++j)if(i!=j&&rng()%5==0){g.nodes[i].outgoing.push_back(edge(id++,j,double(rng()%17)/4));if(rng()%4==0)g.nodes[i].outgoing.push_back(edge(id++,j,double(rng()%17)/4,Primitive::CRAWL_BACKWARD));}Planner p;CHECK(p.install(g));const int goal=attainable(g,p)[0]+1;if(trial<500){CHECK(goal==brute(g,0,1));++exact;}for(int iteration=0;iteration<n*n;++iteration){auto d=p.next();const NodeId source=*g.state.confirmed_current_node_id;auto max=attainable(g,p);const double inf=std::numeric_limits<double>::infinity();std::vector<double> dist(n,inf);dist[source]=0;for(int pass=0;pass<n;++pass)for(int u=0;u<n;++u)if(p.was_visited(u)&&std::isfinite(dist[u]))for(const auto& e:g.nodes[u].outgoing)dist[e.to]=std::min(dist[e.to],dist[u]+e.weight);double best=inf;for(int v=0;v<n;++v)if(!p.was_visited(v)&&max[v]==max[source])best=std::min(best,dist[v]);if(d.status==Status::UNRESOLVED||d.status==Status::NO_REACHABLE_TARGET){CHECK(max[source]==0);int count=0;for(int i=0;i<n;++i)if(p.was_visited(i))++count;CHECK(count==goal);break;}CHECK(d.status==Status::MOVE&&d.command);auto c=*d.command;NodeId u=source;double cost=0;std::unordered_set<NodeId> seen{u};for(auto r:c.movements){const auto& e=lookup(g,u,r);cost+=e.weight;u=e.to;CHECK(seen.insert(u).second);}CHECK(!p.was_visited(u));CHECK(max[u]==max[source]);CHECK(cost==best);++decisions;while(true){bool last=c.movements.size()==1;NodeId v=lookup(g,*g.state.confirmed_current_node_id,c.movements[0]).to;settle(p,g,c,v);if(last)break;c=issue(p);}CHECK(iteration+1<n*n);}}std::cout<<"randomized_graphs=2500, exact_state_space_cases="<<exact<<", fresh_decisions="<<decisions<<'\n';}
+void complex_trap(){Planner p;auto g=graph({1,2,3,4});g.nodes[0].outgoing={edge(1,2,1),edge(2,3,2)};g.nodes[1].outgoing={edge(3,4,1)};g.nodes[2].outgoing={edge(4,1,2)};CHECK(p.install(g));for(NodeId v:{3,1,2,4}){auto c=issue(p);CHECK(lookup(g,*g.state.confirmed_current_node_id,c.movements.front()).to==v);settle(p,g,c,v);}CHECK(p.next().status==Status::UNRESOLVED);}
+void lost_return(){Planner p;auto g=graph({1,2,3,4});g.nodes[0].outgoing={edge(1,2,1),edge(2,3,2)};g.nodes[1].outgoing={edge(3,1,1)};g.nodes[2].outgoing={edge(4,4,2)};CHECK(p.install(g));auto c=issue(p);CHECK(c.movements.front().edge_id==1);settle(p,g,c,2);auto h=g;h.graph_version=2;h.nodes[1].outgoing.clear();CHECK(p.install(h));CHECK(p.next().status==Status::NO_REACHABLE_TARGET);auto j=h;j.graph_version=3;j.nodes[1].outgoing={edge(5,1,1)};CHECK(p.install(j));c=issue(p);CHECK(c.movements.front().edge_id==5);}
+void failure_rebuild(){Planner p;auto g=graph({1,2,3,4});g.nodes[0].outgoing={edge(1,2,1),edge(2,3,2)};g.nodes[1].outgoing={edge(3,1,1)};g.nodes[2].outgoing={edge(4,4,2)};CHECK(p.install(g));auto c=issue(p);CHECK(c.movements.front().edge_id==1);settle(p,g,c,1,Execution::FAILED);c=issue(p);CHECK(c.movements.front().edge_id==2);}
+void no_unnecessary_return(){Planner p;auto g=graph({1,2,3});g.nodes[0].outgoing={edge(1,2,1)};g.nodes[1].outgoing={edge(2,1,1)};CHECK(p.install(g));auto c=issue(p);settle(p,g,c,2);CHECK(p.next().status==Status::NO_REACHABLE_TARGET);CHECK(p.history().size()==1);}
+void large_sparse(){Planner p;auto g=graph({});g.state.confirmed_current_node_id=0;for(int i=0;i<100000;++i){auto n=node(NodeId(i)*100);if(i+1<100000)n.outgoing.push_back(edge(i+1,NodeId(i+1)*100,.25));g.nodes.push_back(std::move(n));}CHECK(p.install(g));for(int i=1;i<100000;++i){auto c=issue(p);settle(p,g,c,NodeId(i)*100);}CHECK(p.next().status==Status::UNRESOLVED&&p.history().size()==99999);}
+int main(){for(auto t:{std::pair{"primitives_ids",primitives_and_ids},std::pair{"zero_cycles",zero_cycles},std::pair{"revisions",revisions},std::pair{"cancellation_anchor",cancellation_and_reanchor},std::pair{"changed_edge_failure",changed_edge_and_failure},std::pair{"reset_fence",reset_fence},std::pair{"confirmation",confirmation_integrity},std::pair{"validation_overflow",validation_overflow},std::pair{"trap",trap},std::pair{"complex_trap",complex_trap},std::pair{"lost_return",lost_return},std::pair{"failure_rebuild",failure_rebuild},std::pair{"randomized",randomized},std::pair{"no_unnecessary_return",no_unnecessary_return},std::pair{"large_sparse",large_sparse}}){try{t.second();std::cout<<t.first<<",PASS\n";}catch(const std::exception&e){std::cerr<<t.first<<",FAIL,"<<e.what()<<'\n';return 1;}}}

@@ -1,389 +1,466 @@
 #pragma once
-
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace m4 {
-
-// Graph types from the benchmark's include/planner.hpp.
-struct Edge { int to, w, mode, len; };
-using Adj = std::vector<std::vector<Edge>>;
+using NodeId = std::uint64_t;
+using EdgeId = std::uint64_t;
 using Revision = std::uint64_t;
-using Cost = std::uint64_t;
-static_assert(std::numeric_limits<int>::digits <= 31, "requires at most 32-bit int");
-
-enum class Status { MOVE, WAIT_GRAPH, NO_REACHABLE_TARGET, UNRESOLVED, COMPLETE, INVALID_INPUT };
-enum class Identity { continuous, new_namespace };
-enum class Execution { arrived, did_not_move };
-enum class EdgeValidation { check, verified_upstream };
-
-struct Step {
-    int from, to;
-    std::size_t slot;
-    int weight;
+using Weight = double;
+static_assert(std::numeric_limits<Weight>::is_iec559 &&
+              std::numeric_limits<Weight>::digits == 53 && sizeof(Weight) == 8,
+              "IEEE binary64 required");
+enum class Mobility { GROUND, AIR };
+enum class Primitive { CRAWL_FORWARD, CRAWL_BACKWARD, TAKEOFF, FLY, LAND };
+struct Pose { double x_m, y_m, z_m, yaw_rad; Mobility mobility_mode; };
+struct Edge {
+    EdgeId id;
+    NodeId to;
+    Weight weight;
+    Primitive primitive;
+    Revision edge_revision;
+    std::int64_t validated_at_ns = 0;
 };
-struct Traversal { Revision revision; Step step; };
+// source_id is the enclosing row's node_id. Producer owns this adjacency view.
+struct Node { NodeId id; Pose pose; std::vector<Edge> outgoing; };
+enum class Execution { IN_PROGRESS, SUCCEEDED, FAILED, STOPPED_EARLY, CANCELLED };
+struct ExecutionState {
+    std::string graph_id;
+    Revision graph_version = 0;
+    std::uint64_t state_sequence = 0;
+    std::optional<std::uint64_t> execution_id;
+    std::optional<EdgeId> edge_id;
+    std::optional<Revision> edge_revision;
+    std::optional<Execution> execution_status;
+    std::optional<NodeId> confirmed_current_node_id;
+    std::int64_t timestamp_ns = 0;
+};
+// Sole input. Producer supplies the full immutable view after atomic updates.
+// This is a C++ view contract, not a ROS wire decoder.
+struct WeightedGraph {
+    std::string schema_version;
+    std::string graph_id;
+    Revision graph_version = 0;
+    std::string coordinate_frame;
+    std::int64_t timestamp_ns = 0;
+    std::vector<Node> nodes;
+    ExecutionState state;
+    // Proposed: upstream attests agreed completion criteria for this revision.
+    std::optional<Revision> verified_complete_revision;
+};
+struct EdgeRef { EdgeId edge_id; Revision edge_revision; };
+struct Command {
+    std::string graph_id;
+    std::uint64_t execution_id = 0;
+    std::vector<EdgeRef> movements; // Only first edge is authorized; suffix is advisory.
+};
+struct Cancellation { std::string graph_id; std::uint64_t execution_id; EdgeRef edge; };
+enum class Status { MOVE, WAIT_EXECUTION, CANCEL, WAIT_GRAPH, NO_REACHABLE_TARGET,
+                    UNRESOLVED, COMPLETE, INVALID_INPUT, COST_OVERFLOW };
 struct Decision {
-    Status status;
-    std::optional<Revision> revision;
-    std::uint64_t ticket = 0;
-    const Step* path = nullptr;  // Forward order. Only path[0] may be executed.
-    std::size_t length = 0;
-    Cost path_weight = 0;
+    Status status = Status::WAIT_GRAPH;
+    std::optional<Command> command;
+    std::optional<Cancellation> cancellation;
 };
+struct Traversal { Revision revision; EdgeId edge; Revision edge_revision; NodeId from, to; Weight weight; };
 
 class Planner {
 public:
     Planner() = default;
     Planner(const Planner&) = delete;
     Planner& operator=(const Planner&) = delete;
-
-    // Retire the previous graph immediately, even if its last command needs settlement.
-    bool expect(Revision r) {
-        if (revision_ && r <= *revision_) return r == *revision_;
-        revision_ = r;
-        retire(Status::WAIT_GRAPH);
-        conflict_ = false;
+    // Borrow the immutable, synchronized graph; do not apply deltas or copy geometry.
+    // Serialized calls only. The producer keeps the view alive until replacement.
+    bool install(const WeightedGraph& g) {
+        if (g.graph_id.empty() || g.schema_version.empty() || g.coordinate_frame.empty() ||
+            g.state.graph_id != g.graph_id || g.state.graph_version > g.graph_version ||
+            !valid_state(g.state)) return reject();
+        const bool reset = !graph_id_.empty() && g.graph_id != graph_id_;
+        if (reset && retired_ids_.count(g.graph_id)) return false;
+        if (reset && pending_) {
+            // Upstream must settle the old execution before switching namespaces.
+            awaiting_reset_ = g.graph_id; invalidate(); request_cancel(); return false;
+        }
+        if (!reset && !graph_id_.empty() && g.graph_version < observed_revision_) return false;
+        if (!reset && last_state_ && g.state.state_sequence < last_state_->state_sequence) return reject();
+        if (!reset && last_state_ && g.state.state_sequence == last_state_->state_sequence &&
+            !same_state(*last_state_, g.state)) return reject();
+        const bool fresh = graph_id_.empty() || reset || !graph_ || g.graph_version != revision_;
+        if (!reset) observed_revision_ = std::max(observed_revision_, g.graph_version);
+        if (reset && awaiting_reset_ && g.graph_id != *awaiting_reset_) return reject();
+        if (reset) {
+            retired_ids_.insert(graph_id_); awaiting_reset_.reset(); last_state_.reset();
+            known_.clear(); history_.clear(); current_.reset(); start_.reset(); failed_.clear(); total_ = 0.0;
+        }
+        if (fresh) {
+            invalidate();
+            graph_id_ = g.graph_id; revision_ = observed_revision_ = g.graph_version;
+            if (!validate(g)) return reject();
+        } else if (g.nodes.size() != index_.size()) return reject();
+        // Same-version adjacency ordering and contents are immutable upstream guarantees.
+        graph_ = &g;
+        const bool new_state = !last_state_ || g.state.state_sequence > last_state_->state_sequence;
+        const auto& st = g.state;
+        bool settled = false, arrived = false;
+        bool expected_arrival = false;
+        if (pending_) {
+            const auto p = *pending_;
+            const bool matches = st.execution_id && *st.execution_id == ticket_ && st.edge_id &&
+                *st.edge_id == p.edge && st.edge_revision && *st.edge_revision == p.edge_revision &&
+                st.graph_version >= p.revision;
+            if (new_state && st.execution_id && *st.execution_id >= ticket_ && !matches) return reject();
+            if (new_state && matches && st.execution_status && *st.execution_status != Execution::IN_PROGRESS) {
+                arrived = *st.execution_status == Execution::SUCCEEDED;
+                expected_arrival = arrived && st.confirmed_current_node_id == p.to;
+                // The upstream result is authoritative; a successful edge may have been
+                // removed before reporting arrival, with the robot re-anchored or unanchored.
+                if (arrived) {
+                    history_.push_back(p); known_[p.to] = true;
+                    if (!fresh) {
+                        const auto it = index_.find(p.to);
+                        if (it != index_.end()) mark_visited(it->second);
+                    }
+                    if (total_) total_ = add(*total_, p.weight);
+                } else {
+                    failed_[p.edge] = p.edge_revision; coverage_valid_ = false;
+                }
+                settled = true; pending_.reset(); cancel_requested_ = false;
+                decision_ = {};
+                if (!fresh && arrived && st.confirmed_current_node_id == p.to) {
+                    if (cursor_ < route_.size()) ++cursor_;
+                } else { route_.clear(); cursor_ = 0; }
+            }
+        } else if (new_state && st.execution_id && *st.execution_id > ticket_) return reject();
+        last_state_ = st;
+        if (awaiting_reset_ && !reset) {
+            invalidate(); if (pending_) request_cancel(); return false;
+        }
+        // Confirmed occupancy is supplied by upstream, not inferred from a route.
+        // A null/missing anchor prohibits new dispatch; it is normal mid-execution.
+        const auto previous = current_;
+        current_ = st.confirmed_current_node_id;
+        if (current_ && !index_.count(*current_)) current_.reset();
+        if (current_) {
+            if (!start_) start_ = current_;
+            known_[*current_] = true;
+        }
+        if (fresh) {
+            visited_.assign(g.nodes.size(), false); candidates_ = 0;
+            for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+                auto entry = known_.emplace(g.nodes[i].id, false);
+                visited_[i] = entry.first->second; if (!visited_[i]) ++candidates_;
+            }
+        } else if (current_) {
+            const auto i = index_.at(*current_);
+            mark_visited(i);
+        }
+        if (pending_) {
+            if (current_ && *current_ != pending_->from) {
+                coverage_valid_ = false; route_.clear(); cursor_ = 0;
+            }
+            if (cancel_requested_ || (fresh && !pending_valid())) request_cancel();
+            else { decision_ = {}; decision_.status = Status::WAIT_EXECUTION; }
+            return true;
+        }
+        if (!settled && previous != current_) { route_.clear(); cursor_ = 0; }
+        if ((!expected_arrival && previous != current_) || (settled && !expected_arrival)) coverage_valid_ = false;
+        if (!current_) { route_.clear(); cursor_ = 0; }
+        decision_ = {};
         return true;
     }
-
-    bool install(Revision r, const Adj& graph, int confirmed, Identity ids,
-                 const std::vector<int>& verified_exclusions = {},
-                 EdgeValidation validation = EdgeValidation::check) {
-        if (!expect(r) || conflict_) return false;
-        if (graph_) {
-            if (graph_ == &graph && confirmed == installed_at_ && ids == installed_ids_ &&
-                same_exclusions(verified_exclusions)) return true;
-            retire(Status::INVALID_INPUT);
-            conflict_ = true;
-            return false;
+    bool install(WeightedGraph&&) = delete;
+    bool install(const WeightedGraph&&) = delete;
+    const Decision& next() {
+        if (pending_) {
+            if (cancel_requested_) request_cancel();
+            else { decision_ = {}; decision_.status = Status::WAIT_EXECUTION; }
+            return decision_;
         }
-        if (pending_) return false;
-        stopped_ = Status::INVALID_INPUT;
-        const auto n = graph.size();
-        const auto valid = [n](int v) { return v >= 0 && static_cast<std::size_t>(v) < n; };
-        if (!valid(confirmed) || n - 1 > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-            (ids != Identity::continuous && ids != Identity::new_namespace) ||
-            (ids == Identity::continuous && current_ >= 0 && current_ != confirmed))
-            return false;
-        if (validation != EdgeValidation::verified_upstream) {
-            if (validation != EdgeValidation::check) return false;
-            for (const auto& row : graph)
-                for (const auto& e : row)
-                    if (!valid(e.to) || e.w <= 0) return false;
+        if (!graph_) return decision_;
+        if (!current_) return stop(Status::WAIT_GRAPH);
+        if (graph_->verified_complete_revision == revision_) return stop(Status::COMPLETE);
+        if (cursor_ == route_.size()) {
+            if (!candidates_) return stop(Status::UNRESOLVED);
+            if (!select_route()) return stop(overflow_ ? Status::COST_OVERFLOW : Status::NO_REACHABLE_TARGET);
         }
-        for (int v : verified_exclusions)
-            if (!valid(v)) return false;
-        const bool smaller_namespace = ids == Identity::new_namespace && n < nodes_.size() / 2;
-        if (smaller_namespace) {
-            std::vector<int> fresh;
-            fresh.reserve(verified_exclusions.size());
-            exclusions_.swap(fresh);
-        } else {
-            exclusions_.reserve(verified_exclusions.size());
+        if (ticket_ == std::numeric_limits<std::uint64_t>::max()) return stop(Status::INVALID_INPUT);
+        const auto& first = route_[cursor_]; const auto& edge = at(first);
+        pending_ = Traversal{revision_, edge.id, edge.edge_revision, graph_->nodes[first.from].id, edge.to, edge.weight};
+        decision_ = {}; decision_.command.emplace(); auto& cmd = *decision_.command;
+        cmd.graph_id = graph_id_; cmd.execution_id = ++ticket_;
+        cmd.movements.reserve(route_.size() - cursor_);
+        for (std::size_t i = cursor_; i < route_.size(); ++i) {
+            const auto& e = at(route_[i]); cmd.movements.push_back({e.id, e.edge_revision});
         }
-
-        if (ids == Identity::new_namespace) {
-            // At an identity reset a much smaller namespace need not retain old buffers.
-            if (smaller_namespace) {
-                decltype(nodes_)(n).swap(nodes_);
-                decltype(history_){}.swap(history_);
-                decltype(labels_){}.swap(labels_);
-                decltype(route_){}.swap(route_);
-                decltype(failed_){}.swap(failed_);
-            } else {
-                nodes_.assign(n, 0);
-            }
-            history_.clear();
-            visited_count_ = 0;
-            current_ = -1;
-        } else if (n > nodes_.size()) {
-            nodes_.resize(n);
-        }
-        if (current_ < 0) {
-            start_ = current_ = confirmed;
-            nodes_[confirmed] = visited;
-            ++visited_count_;
-        }
-        std::size_t present_visited = visited_count_;
-        const auto missing = nodes_.size() - n;
-        if (missing) {
-            auto split = nodes_.begin() + n;
-            if (missing < n)
-                present_visited -= static_cast<std::size_t>(std::count(split, nodes_.end(), visited));
-            else
-                present_visited = static_cast<std::size_t>(std::count(nodes_.begin(), split, visited));
-        }
-        candidates_ = n - present_visited;
-        absent_ = (nodes_.size() - n) - (visited_count_ - present_visited);
-        for (int v : verified_exclusions) {
-            if (nodes_[v] & excluded) continue;
-            if (nodes_[v] == 0) --candidates_;
-            nodes_[v] |= excluded;
-            exclusions_.push_back(v);
-        }
-        installed_at_ = confirmed;
-        installed_ids_ = ids;
-        graph_ = &graph;
-        stopped_.reset();
-        return true;
+        decision_.status = Status::MOVE;
+        return decision_;
     }
-    bool install(Revision, const Adj&&, int, Identity, const std::vector<int>& = {},
-                 EdgeValidation = EdgeValidation::check) = delete;
-
-    Decision next() {
-        if (stopped_) return {*stopped_, revision_};
-        if (!pending_) {
-            if (cursor_ == route_.size()) {
-                if (!candidates_) return stop(Status::UNRESOLVED);
-                if (!select_route()) return stop(Status::NO_REACHABLE_TARGET);
-            }
-            const auto& step = route_[cursor_];
-            if (ticket_ == std::numeric_limits<std::uint64_t>::max() ||
-                static_cast<Cost>(step.weight) > std::numeric_limits<Cost>::max() - total_)
-                return stop(Status::INVALID_INPUT);
-            pending_ = Traversal{*revision_, step};
-            ++ticket_;
-        }
-        return {Status::MOVE, revision_, ticket_, route_.data() + cursor_,
-                route_.size() - cursor_, remaining_cost_};
-    }
-
-    bool acknowledge(Revision r, std::uint64_t ticket, Execution result, int confirmed) {
-        if (!pending_ || r != pending_->revision || ticket != ticket_) return false;
-        const auto& step = pending_->step;
-        const bool arrived = result == Execution::arrived;
-        if ((!arrived && result != Execution::did_not_move) ||
-            confirmed != (arrived ? step.to : step.from)) {
-            stopped_ = Status::INVALID_INPUT;
-            return false;
-        }
-        if (arrived) {
-            history_.push_back(*pending_);
-            total_ += static_cast<Cost>(step.weight);
-            current_ = confirmed;
-            if (!(nodes_[confirmed] & visited)) {
-                if (graph_ && nodes_[confirmed] == 0) --candidates_;
-                nodes_[confirmed] |= visited;
-                ++visited_count_;
-            }
-            if (graph_) {
-                ++cursor_;
-                remaining_cost_ -= static_cast<Cost>(step.weight);
-            }
-        } else if (graph_) {
-            const auto source = static_cast<std::size_t>(step.from);
-            if (source >= failed_.size()) failed_.resize(source + 1);
-            auto& mask = failed_[source];
-            if (!mask) mask = std::make_unique<std::vector<bool>>((*graph_)[step.from].size());
-            (*mask)[step.slot] = true;
-            route_.clear();
-            cursor_ = 0;
-        }
-        pending_.reset();
-        if (graph_) stopped_.reset();
-        else stopped_ = conflict_ ? Status::INVALID_INPUT : Status::WAIT_GRAPH;
-        return true;
-    }
-
-    // The call itself attests verified mission-wide completion for this revision.
-    bool confirm_complete(Revision r) {
-        if (!graph_ || r != *revision_ || pending_ || candidates_) return false;
-        stopped_ = Status::COMPLETE;
-        return true;
-    }
-
-    int start() const { return start_; }
-    int current() const { return current_; }
-    bool was_visited(int v) const {
-        return v >= 0 && static_cast<std::size_t>(v) < nodes_.size() && (nodes_[v] & visited);
-    }
+    std::optional<NodeId> current() const { return current_; }
+    std::optional<NodeId> start() const { return start_; }
+    bool was_visited(NodeId id) const { auto i = known_.find(id); return i != known_.end() && i->second; }
     const std::vector<Traversal>& history() const { return history_; }
-    Cost total_weight() const { return total_; }
-    std::size_t visited_nodes() const { return visited_count_; }
+    std::optional<Weight> total_weight() const { return total_; }
     std::size_t active_candidates() const { return candidates_; }
-    std::size_t absent_unvisited() const { return absent_; }
-
+    std::size_t absent_unvisited() const {
+        std::size_t count = 0;
+        if (graph_) for (const auto& kv : known_) if (!kv.second && !index_.count(kv.first)) ++count;
+        return count;
+    }
 private:
-    static constexpr unsigned char visited = 1, excluded = 2, matched = 4;
-    struct Label {
-        std::uint64_t epoch = 0;
-        Cost cost;
-        std::size_t slot;
-        int parent, next;
-    };
-
-    const Adj* graph_ = nullptr;
-    std::optional<Revision> revision_;
-    std::optional<Status> stopped_ = Status::WAIT_GRAPH;
-    bool conflict_ = false;
-    int start_ = -1, current_ = -1;
-    int installed_at_ = -1;
-    Identity installed_ids_ = Identity::continuous;
-    std::vector<unsigned char> nodes_;
-    std::vector<int> exclusions_;
-    std::size_t visited_count_ = 0, candidates_ = 0, absent_ = 0;
+    struct Step { int from, to; std::size_t slot; };
+    struct Label { std::uint64_t epoch = 0; Weight cost; std::size_t slot; int parent, next; };
+    const WeightedGraph* graph_ = nullptr;
+    std::string graph_id_;
+    Revision revision_ = 0, observed_revision_ = 0;
+    std::unordered_set<std::string> retired_ids_;
+    std::optional<std::string> awaiting_reset_;
+    std::optional<ExecutionState> last_state_;
+    std::unordered_map<NodeId, int> index_;
+    std::unordered_map<NodeId, bool> known_;
+    std::vector<bool> visited_;
+    std::optional<NodeId> current_, start_;
+    std::size_t candidates_ = 0;
     std::vector<Traversal> history_;
-    Cost total_ = 0;
+    std::optional<Weight> total_ = 0.0;
     std::vector<Step> route_;
     std::size_t cursor_ = 0;
-    Cost remaining_cost_ = 0;
     std::optional<Traversal> pending_;
     std::uint64_t ticket_ = 0, epoch_ = 0;
     std::vector<Label> labels_;
-    std::vector<std::unique_ptr<std::vector<bool>>> failed_;
-
-    bool same_exclusions(const std::vector<int>& supplied) {
-        if (supplied.empty()) return exclusions_.empty();
-        std::size_t count = 0;
-        for (int v : supplied) {
-            if (v < 0 || static_cast<std::size_t>(v) >= graph_->size() ||
-                !(nodes_[v] & excluded)) return false; // retire() clears temporary marks.
-            if (!(nodes_[v] & matched)) { nodes_[v] |= matched; ++count; }
+    std::unordered_map<EdgeId, Revision> failed_;
+    Decision decision_;
+    bool overflow_ = false, cancel_requested_ = false;
+    // Cache only reachability analysis, not another graph. Components are numbered sink-first.
+    bool coverage_valid_ = false;
+    std::vector<int> component_, remaining_, downstream_, score_;
+    void mark_visited(int v) {
+        if (visited_[v]) return;
+        visited_[v] = true; --candidates_;
+        if (coverage_valid_) {
+            const int c = component_[v];
+            if (c >= 0) --remaining_[c];
+            else coverage_valid_ = false;
         }
-        for (int v : exclusions_) nodes_[v] &= static_cast<unsigned char>(~matched);
-        return count == exclusions_.size();
     }
-
-    void retire(Status status) {
-        for (int v : exclusions_) nodes_[v] &= visited;
-        exclusions_.clear();
-        graph_ = nullptr;
-        stopped_ = status;
-        route_.clear();
-        cursor_ = 0;
-        candidates_ = absent_ = 0;
-        failed_.clear();
+    static std::optional<Weight> add(Weight a, Weight b) {
+        if (std::min(a,b) > std::numeric_limits<Weight>::max() - std::max(a,b)) return std::nullopt;
+        const Weight result = a + b;
+        if (!std::isfinite(result)) return std::nullopt;
+        return result;
     }
-    Decision stop(Status status) {
-        stopped_ = status;
-        return {status, revision_};
+    static bool valid_pose(const Pose& p) {
+        return std::isfinite(p.x_m) && std::isfinite(p.y_m) && std::isfinite(p.z_m) && std::isfinite(p.yaw_rad) &&
+               (p.mobility_mode == Mobility::GROUND || p.mobility_mode == Mobility::AIR);
     }
-    const std::vector<bool>* failed_slots(int u) const {
-        const auto source = static_cast<std::size_t>(u);
-        return source < failed_.size() ? failed_[source].get() : nullptr;
-    }
-    Step step_at(int from, std::size_t slot) const {
-        const auto& e = (*graph_)[from][slot];
-        return {from, e.to, slot, e.w};
-    }
-
-    // Extracted policy 2: local branch first, otherwise capped FIFO label correction.
-    bool select_route() {
-        const auto& row = (*graph_)[current_];
-        const auto* failed = failed_slots(current_);
-        // Every legal weight fits signed int, so UINT_MAX cannot be an edge cost.
-        unsigned min_w = std::numeric_limits<unsigned>::max();
-        Step local{current_, -1, 0, 0};
-        for (std::size_t i = 0; i < row.size(); ++i) {
-            if (failed && (*failed)[i]) continue;
-            const auto& e = row[i];
-            min_w = std::min(min_w, static_cast<unsigned>(e.w));
-            if (nodes_[e.to] == 0 && (local.to < 0 || e.w < local.weight ||
-                (e.w == local.weight && e.to < local.to))) local = {current_, e.to, i, e.w};
+    static bool valid_primitive(Primitive p) {
+        switch (p) {
+        case Primitive::CRAWL_FORWARD: case Primitive::CRAWL_BACKWARD: case Primitive::FLY:
+        case Primitive::TAKEOFF: case Primitive::LAND: return true;
         }
-        if (local.to >= 0 && static_cast<unsigned>(local.weight) == min_w) {
-            route_.resize(1);
-            route_[0] = local;
-            remaining_cost_ = static_cast<Cost>(local.weight);
-        } else {
-            if (min_w == std::numeric_limits<unsigned>::max()) return false;
-            const Cost cap = local.to < 0 ? std::numeric_limits<Cost>::max()
-                                          : static_cast<Cost>(local.weight);
-            const int best = search(cap);
-            if (best < 0) return false;
-            std::size_t length = 0;
-            for (int v = best; v != current_; v = labels_[v].parent) ++length;
-            route_.resize(length);
-            for (int v = best; v != current_;) {
-                const auto& label = labels_[v];
-                route_[--length] = step_at(label.parent, label.slot);
-                v = label.parent;
+        return false;
+    }
+    static bool valid_state(const ExecutionState& s) {
+        const bool has = s.execution_id.has_value();
+        if (s.edge_id.has_value() != has || s.edge_revision.has_value() != has || s.execution_status.has_value() != has) return false;
+        if (!has) return true;
+        switch (*s.execution_status) {
+        case Execution::IN_PROGRESS: case Execution::SUCCEEDED: case Execution::FAILED:
+        case Execution::STOPPED_EARLY: case Execution::CANCELLED: return true;
+        }
+        return false;
+    }
+    static bool same_state(const ExecutionState& a, const ExecutionState& b) {
+        return a.graph_id == b.graph_id && a.graph_version == b.graph_version && a.state_sequence == b.state_sequence &&
+            a.execution_id == b.execution_id && a.edge_id == b.edge_id && a.edge_revision == b.edge_revision &&
+            a.execution_status == b.execution_status && a.confirmed_current_node_id == b.confirmed_current_node_id &&
+            a.timestamp_ns == b.timestamp_ns;
+    }
+    bool validate(const WeightedGraph& g) {
+        if (g.nodes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+        index_.clear(); index_.reserve(g.nodes.size());
+        for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+            const auto& n = g.nodes[i];
+            if (!valid_pose(n.pose) || !index_.emplace(n.id, static_cast<int>(i)).second) return false;
+        }
+        std::unordered_set<EdgeId> ids;
+        for (const auto& n : g.nodes) for (const auto& e : n.outgoing) {
+            if (!index_.count(e.to) || !ids.insert(e.id).second || !std::isfinite(e.weight) || e.weight < 0 ||
+                !valid_primitive(e.primitive)) return false;
+        }
+        return true;
+    }
+    bool pending_valid() const {
+        const auto& p = *pending_;
+        auto it = index_.find(p.from);
+        if (it == index_.end() || !index_.count(p.to)) return false;
+        for (const auto& e : graph_->nodes[it->second].outgoing)
+            if (e.id == p.edge) return e.to == p.to && e.edge_revision == p.edge_revision;
+        return false;
+    }
+    void request_cancel() {
+        cancel_requested_ = true; decision_ = {}; decision_.status = Status::CANCEL;
+        decision_.cancellation = Cancellation{graph_id_, ticket_, {pending_->edge, pending_->edge_revision}};
+    }
+    void invalidate() { coverage_valid_ = false; graph_ = nullptr; route_.clear(); cursor_ = 0; candidates_ = 0; decision_ = {}; }
+    bool reject() { invalidate(); if (pending_) request_cancel(); else decision_.status = Status::INVALID_INPUT; return false; }
+    const Decision& stop(Status s) { decision_ = {}; decision_.status = s; return decision_; }
+    const Edge& at(const Step& s) const { return graph_->nodes[s.from].outgoing[s.slot]; }
+    bool is_failed(const Edge& e) const { auto it = failed_.find(e.id); return it != failed_.end() && it->second == e.edge_revision; }
+    bool lower_id(int a, int b) const { return graph_->nodes[a].id < graph_->nodes[b].id; }
+
+    // Nonrecursive Tarjan, only on nodes reachable from the confirmed anchor.
+    // Components are emitted in reverse topological order. Count existing
+    // unvisited candidates, then compute the largest attainable downstream count.
+    // No reverse edges, geometry, or new movements are generated.
+    void analyze_coverage(int source) {
+        const auto n = graph_->nodes.size();
+        component_.assign(n, -1); remaining_.clear(); downstream_.clear(); score_.clear();
+        std::vector<int> number(n, -1), low(n), active;
+        struct Frame { int u; std::size_t next; };
+        std::vector<Frame> dfs;
+        int seq = 0;
+        auto push = [&](int v) { number[v] = low[v] = seq++; active.push_back(v); dfs.push_back({v,0}); };
+        push(source);
+        while (!dfs.empty()) {
+            auto& f = dfs.back(); const int u = f.u;
+            const auto& row = graph_->nodes[u].outgoing;
+            if (f.next < row.size()) {
+                const auto& e = row[f.next++]; if (is_failed(e)) continue;
+                const int v = index_.at(e.to);
+                if (number[v] < 0) push(v);
+                else if (component_[v] < 0) low[u] = std::min(low[u],number[v]);
+                continue;
             }
-            remaining_cost_ = labels_[best].cost;
+            if (low[u] == number[u]) {
+                const int c = static_cast<int>(remaining_.size());
+                std::size_t begin = active.size()-1;
+                while (active[begin] != u) --begin;
+                int count = 0, best = 0;
+                for (std::size_t j=begin;j<active.size();++j) {
+                    const int v=active[j]; component_[v]=c; if (!visited_[v]) ++count;
+                }
+                for (std::size_t j=begin;j<active.size();++j)
+                    for (const auto& e:graph_->nodes[active[j]].outgoing) {
+                        if (is_failed(e)) continue;
+                        const int t=component_[index_.at(e.to)];
+                        if (t!=c) best=std::max(best,score_[t]);
+                    }
+                remaining_.push_back(count); downstream_.push_back(best); score_.push_back(count+best);
+                active.resize(begin);
+            }
+            dfs.pop_back();
+            if (!dfs.empty()) { const int p=dfs.back().u; low[p]=std::min(low[p],low[u]); }
         }
-        if (candidates_ == 2 && route_.size() == 1 && row.size() > 1 &&
-            (*graph_)[route_[0].to].empty())
-            defer_final_sink(row, failed);
+        coverage_valid_=true;
+    }
+    bool preserves_coverage(int u,int v) const {
+        const int a=component_[u], b=component_[v];
+        // Finish reachable candidates in this returnable region before leaving.
+        // If leaving is necessary, retain a maximum-candidate continuation.
+        return a==b || (remaining_[a]==0 && score_[b]>0 && score_[b]==downstream_[a]);
+    }
+    // A direct reverse edge proves returnability without a graph-wide scan.
+    // If every edge of the selected route is reversible, no reachable candidate
+    // can be lost by following it. Otherwise analyze only once per valid view.
+    bool known_reversible() const {
+        for (const auto& s : route_) {
+            const NodeId from = graph_->nodes[s.from].id;
+            bool reverse = false;
+            for (const auto& e : graph_->nodes[s.to].outgoing)
+                if (e.to == from && !is_failed(e)) { reverse = true; break; }
+            if (!reverse) return false;
+        }
+        return true;
+    }
+    bool select_route() {
+        if (!choose_route()) return false;
+        if (coverage_valid_ || candidates_ == 1 || known_reversible()) return true;
+        analyze_coverage(index_.at(*current_));
+        for (const auto& s : route_) if (!preserves_coverage(s.from,s.to)) return choose_route();
+        return true;
+    }
+    // Hybrid 1.0 on eligible edges: direct minimum, otherwise bounded FIFO correction.
+    bool choose_route() {
+        overflow_ = false;
+        const int u = index_.at(*current_);
+        const auto& row = graph_->nodes[u].outgoing;
+        Weight min_w = std::numeric_limits<Weight>::infinity();
+        Step local{u, -1, 0};
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            const auto& e = row[i]; if (is_failed(e)) continue;
+            const int v = index_.at(e.to);
+            if (coverage_valid_ && !preserves_coverage(u,v)) continue;
+            min_w = std::min(min_w, e.weight);
+            if (!visited_[v] && (local.to < 0 || e.weight < at(local).weight ||
+                (e.weight == at(local).weight && lower_id(v, local.to)))) local = {u, v, i};
+        }
+        if (local.to >= 0 && at(local).weight == min_w) {
+            route_.assign(1, local);
+        } else {
+            if (!std::isfinite(min_w)) return false;
+            const Weight cap = local.to < 0 ? std::numeric_limits<Weight>::max() : at(local).weight;
+            const int best = search(u, cap);
+            if (best < 0) return false;
+            route_.clear();
+            for (int v = best; v != u;) {
+                const auto& label = labels_[v];
+                // Strict relaxation and nonnegative weights prevent predecessor cycles.
+                if (route_.size() >= graph_->nodes.size() || label.parent < 0) {
+                    route_.clear(); return false;
+                }
+                route_.push_back({label.parent, v, label.slot}); v = label.parent;
+            }
+            std::reverse(route_.begin(), route_.end());
+        }
         cursor_ = 0;
         return true;
     }
-
-    // With exactly two targets, entering a sink first loses the other one.
-    // Change the first move only with a supplied A->C->sink witness.
-    void defer_final_sink(const Adj::value_type& row, const std::vector<bool>* failed) {
-        const int sink = route_[0].to;
-        Step other{current_, -1, 0, 0};
-        for (std::size_t i = 0; i < row.size(); ++i) {
-            const auto& e = row[i];
-            if (e.to != sink && nodes_[e.to] == 0 && (!failed || !(*failed)[i]) &&
-                (other.to < 0 || e.w < other.weight)) other = {current_, e.to, i, e.w};
-        }
-        if (other.to < 0) return;
-        const auto& onward = (*graph_)[other.to];
-        // An unvisited node has never been a source of a failed movement.
-        for (std::size_t i = 0; i < onward.size(); ++i) {
-            const auto& e = onward[i];
-            if (e.to == sink && static_cast<Cost>(other.weight) + static_cast<Cost>(e.w) <=
-                                    std::numeric_limits<Cost>::max() - total_) {
-                route_[0] = other;
-                remaining_cost_ = static_cast<Cost>(other.weight);
-                return;
-            }
-        }
-    }
-
-    int search(Cost cap) {
-        if (labels_.size() < graph_->size()) labels_.resize(graph_->size());
+    int search(int source, Weight cap) {
+        if (labels_.size() < graph_->nodes.size()) labels_.resize(graph_->nodes.size());
         if (epoch_ == std::numeric_limits<std::uint64_t>::max()) {
-            for (auto& label : labels_) label.epoch = 0;
+            for (auto& l : labels_) l.epoch = 0;
             epoch_ = 0;
         }
         ++epoch_;
-        int head = current_, tail = current_, best = -1, pass_end = current_;
-        labels_[head] = {epoch_, 0, 0, -1, -1};
+        int head = source, tail = source, best = -1, pass_end = source;
+        labels_[source] = {epoch_, 0.0, 0, -1, -1};
         while (head >= 0) {
-            const int u = head;
-            auto& here = labels_[u];
-            head = here.next;
-            if (head < 0) tail = -1;
-            here.next = -1;
-            const auto& row = (*graph_)[u];
-            const auto* failed = failed_slots(u);
+            const int u = head; auto& here = labels_[u];
+            head = here.next; if (head < 0) tail = -1; here.next = -1;
+            const auto& row = graph_->nodes[u].outgoing;
             for (std::size_t i = 0; i < row.size(); ++i) {
-                if (failed && (*failed)[i]) continue;
-                const auto& e = row[i];
-                const int v = e.to;
-                const Cost cost = here.cost + static_cast<Cost>(e.w);
-                auto& label = labels_[v];
+                const auto& e = row[i]; if (is_failed(e)) continue;
+                const int v = index_.at(e.to);
+                if (coverage_valid_ && !preserves_coverage(u,v)) continue;
+                const auto sum = add(here.cost, e.weight);
+                if (!sum) { overflow_ = true; continue; }
+                const Weight cost = *sum; auto& label = labels_[v];
                 if (cost > cap || (label.epoch == epoch_ && cost >= label.cost)) continue;
                 if (label.epoch != epoch_) label.next = -1;
-                label.epoch = epoch_;
-                label.cost = cost;
-                label.parent = u;
-                label.slot = i;
-                if (nodes_[v] == 0) {
+                label.epoch = epoch_; label.cost = cost; label.parent = u; label.slot = i;
+                if (!visited_[v]) {
                     if (best < 0 || cost < labels_[best].cost ||
-                        (cost == labels_[best].cost && v < best)) best = v;
+                        (cost == labels_[best].cost && lower_id(v, best))) best = v;
                 } else if (label.next < 0 && tail != v) {
-                    // A queued node either has a successor or is the FIFO tail.
-                    if (tail < 0) head = v;
-                    else labels_[tail].next = v;
+                    if (tail < 0) head = v; else labels_[tail].next = v;
                     tail = v;
                 }
             }
             if (u == pass_end) {
                 pass_end = tail;
                 if (best >= 0) {
-                    // Positive edges: a pending label must be strictly cheaper to
-                    // reach or tie the incumbent. Examine each FIFO pass at most once.
+                    // Zero edges can tie the incumbent. Only strictly larger labels
+                    // are safe to skip, including ties created by binary64 rounding.
                     int v = head;
-                    while (v >= 0 && labels_[v].cost >= labels_[best].cost) v = labels_[v].next;
+                    while (v >= 0 && labels_[v].cost > labels_[best].cost) v = labels_[v].next;
                     if (v < 0) break;
                 }
             }
@@ -391,5 +468,4 @@ private:
         return best;
     }
 };
-
 } // namespace m4
