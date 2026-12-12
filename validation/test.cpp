@@ -23,7 +23,23 @@ const Edge& lookup(const WeightedGraph& g,NodeId from,EdgeRef ref) {
     for(const auto& n:g.nodes) if(n.id==from)for(const auto& e:n.outgoing)if(e.id==ref.edge_id&&e.edge_revision==ref.edge_revision)return e;
     throw std::runtime_error("edge missing");
 }
+void rotation() {
+    auto g = graph({1, 2, 3});
+    g.nodes[1].pose = g.nodes[0].pose;
+    g.nodes[1].pose.yaw_rad = 1.0;
+    g.nodes[0].outgoing = {edge(91, 2, 0, Primitive::ROTATE, 3)};
+    g.nodes[1].outgoing = {edge(92, 3, 1)};
+    Planner p;
+    CHECK(p.install(g));
+    auto turn = issue(p);
+    CHECK(turn.movements.front().edge_id == 91 && turn.movements.front().edge_revision == 3);
+    CHECK(!p.was_visited(2) && p.next().status == Status::WAIT_EXECUTION);
+    settle(p, g, turn, 2);
+    CHECK(p.was_visited(2) && *p.total_weight() == 0);
+    CHECK(issue(p).movements.front().edge_id == 92);
+}
 void primitives_and_ids(){
+    rotation();
     const NodeId hi=std::numeric_limits<NodeId>::max();Planner p;auto g=graph({hi,10,20,30,40,50});
     g.nodes[1].pose=g.nodes[0].pose;g.nodes[1].pose.yaw_rad=1.0; // heading-specific node
     g.nodes[0].outgoing={edge(hi,10,.5),edge(1,10,.9,Primitive::CRAWL_BACKWARD)};

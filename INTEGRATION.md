@@ -4,7 +4,7 @@
 
 One input: a synchronized, immutable sparse weighted directed adjacency view, with execution state in the same delivery. The Weighted Graph producer owns graph maintenance, applies atomic incremental updates and supplies the complete read-only view. The planner borrows it; it does not reconstruct graph geometry, apply transport deltas, assign costs, detect frontiers from raw maps or copy trajectories. No additional input source or standalone planner adapter. Calls must be serialized and the borrowed view must remain alive and immutable until replaced. The producer or its transport layer owns any snapshot/delta decoding and synchronization.
 
-The five validated movement types are CRAWL_FORWARD, CRAWL_BACKWARD, TAKEOFF, FLY and LAND. Straight/curved movements are opaque to the planner. Ground rotation is not an independent edge. Source/target headings are identified by their stable node IDs. Parallel edges retain distinct edge IDs.
+The six supported movement types are CRAWL_FORWARD, CRAWL_BACKWARD, TAKEOFF, FLY, LAND and ROTATE. Straight/curved movements are opaque to the planner. For an independent ROTATE, supply a validated in-place turn between distinct node IDs with the same position and mobility mode and different headings. The cost function supplies zero weight. The planner preserves the supplied weight and requires execution feedback even for a zero-cost turn. Source/target headings are identified by their stable node IDs. Parallel edges retain distinct edge IDs.
 
 ## Input
 

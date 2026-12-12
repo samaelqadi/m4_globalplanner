@@ -19,7 +19,7 @@ static_assert(std::numeric_limits<Weight>::is_iec559 &&
               std::numeric_limits<Weight>::digits == 53 && sizeof(Weight) == 8,
               "IEEE binary64 required");
 enum class Mobility { GROUND, AIR };
-enum class Primitive { CRAWL_FORWARD, CRAWL_BACKWARD, TAKEOFF, FLY, LAND };
+enum class Primitive { CRAWL_FORWARD, CRAWL_BACKWARD, TAKEOFF, FLY, LAND, ROTATE };
 struct Pose { double x_m, y_m, z_m, yaw_rad; Mobility mobility_mode; };
 struct Edge {
     EdgeId id;
@@ -263,7 +263,7 @@ private:
     static bool valid_primitive(Primitive p) {
         switch (p) {
         case Primitive::CRAWL_FORWARD: case Primitive::CRAWL_BACKWARD: case Primitive::FLY:
-        case Primitive::TAKEOFF: case Primitive::LAND: return true;
+        case Primitive::TAKEOFF: case Primitive::LAND: case Primitive::ROTATE: return true;
         }
         return false;
     }
