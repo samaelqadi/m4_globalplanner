@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -11,6 +12,13 @@
 #include <vector>
 
 namespace m4 {
+#ifdef M4_COUNT_OPS
+struct OperationCounts { std::uint64_t install_calls=0; std::uint64_t node_validation=0; std::uint64_t edge_validation=0; std::uint64_t route_choices=0; std::uint64_t direct_edge_inspections=0; std::uint64_t target_checks=0; std::uint64_t search_calls=0; std::uint64_t search_edge_inspections=0; std::uint64_t relaxations=0; std::uint64_t scc_vertices=0; std::uint64_t scc_edges=0; std::uint64_t reverse_edge_inspections=0; std::uint64_t route_extraction=0; std::uint64_t route_refs=0; std::uint64_t place_lookups=0; std::uint64_t place_updates=0; };
+#define M4_OP(field) (++ops_.field)
+#else
+#define M4_OP(field) ((void)0)
+#endif
+
 using NodeId = std::uint64_t;
 using EdgeId = std::uint64_t;
 using Revision = std::uint64_t;
@@ -64,7 +72,7 @@ struct Command {
 };
 struct Cancellation { std::string graph_id; std::uint64_t execution_id; EdgeRef edge; };
 enum class Status { MOVE, WAIT_EXECUTION, CANCEL, WAIT_GRAPH, NO_REACHABLE_TARGET,
-                    UNRESOLVED, COMPLETE, INVALID_INPUT, COST_OVERFLOW };
+                    UNRESOLVED, COMPLETE, INVALID_INPUT, COST_OVERFLOW, BUDGET };
 struct Decision {
     Status status = Status::WAIT_GRAPH;
     std::optional<Command> command;
@@ -75,11 +83,20 @@ struct Traversal { Revision revision; EdgeId edge; Revision edge_revision; NodeI
 class Planner {
 public:
     Planner() = default;
+#ifdef M4_COUNT_OPS
+    const OperationCounts& counts() const { return ops_; }
+    std::vector<std::size_t> live_sizes() const {
+        return {index_.size(),known_.size(),occupied_places_.size(),unoccupied_places_.size(),
+                history_.size(),route_.size(),labels_.size(),failed_.size(),component_.size(),
+                remaining_.size(),downstream_.size(),score_.size()};
+    }
+#endif
     Planner(const Planner&) = delete;
     Planner& operator=(const Planner&) = delete;
     // Borrow the immutable, synchronized graph; do not apply deltas or copy geometry.
     // Serialized calls only. The producer keeps the view alive until replacement.
     bool install(const WeightedGraph& g) {
+        M4_OP(install_calls);
         if (g.graph_id.empty() || g.schema_version.empty() || g.coordinate_frame.empty() ||
             g.state.graph_id != g.graph_id || g.state.graph_version > g.graph_version ||
             !valid_state(g.state)) return reject();
@@ -98,9 +115,10 @@ public:
         if (reset && awaiting_reset_ && g.graph_id != *awaiting_reset_) return reject();
         if (reset) {
             retired_ids_.insert(graph_id_); awaiting_reset_.reset(); last_state_.reset();
-            known_.clear(); history_.clear(); current_.reset(); start_.reset(); failed_.clear(); total_ = 0.0;
+            known_.clear(); occupied_places_.clear(); unoccupied_places_.clear(); history_.clear(); current_.reset(); start_.reset(); failed_.clear(); total_ = 0.0;
         }
         if (fresh) {
+            targets_.clear();
             invalidate();
             graph_id_ = g.graph_id; revision_ = observed_revision_ = g.graph_version;
             if (!validate(g)) return reject();
@@ -124,13 +142,16 @@ public:
                 // removed before reporting arrival, with the robot re-anchored or unanchored.
                 if (arrived) {
                     history_.push_back(p); known_[p.to] = true;
+                    if (expected_arrival) occupy(pending_place_, p.to);
                     if (!fresh) {
                         const auto it = index_.find(p.to);
                         if (it != index_.end()) mark_visited(it->second);
                     }
                     if (total_) total_ = add(*total_, p.weight);
                 } else {
-                    failed_[p.edge] = p.edge_revision; coverage_valid_ = false;
+                    if (!(observation_mode_ && cancel_requested_ && *st.execution_status == Execution::CANCELLED))
+                        failed_[p.edge] = p.edge_revision;
+                    coverage_valid_ = false;
                 }
                 settled = true; pending_.reset(); cancel_requested_ = false;
                 decision_ = {};
@@ -151,12 +172,19 @@ public:
         if (current_) {
             if (!start_) start_ = current_;
             known_[*current_] = true;
+            occupy(place(g.nodes[index_.at(*current_)].pose), *current_);
         }
         if (fresh) {
             visited_.assign(g.nodes.size(), false); candidates_ = 0;
+            unoccupied_places_.clear();
             for (std::size_t i = 0; i < g.nodes.size(); ++i) {
                 auto entry = known_.emplace(g.nodes[i].id, false);
-                visited_[i] = entry.first->second; if (!visited_[i]) ++candidates_;
+                visited_[i] = entry.first->second; if (!visited_[i]) {
+                    ++candidates_;
+                    const auto location=place(g.nodes[i].pose);
+                    M4_OP(place_lookups);
+                    if (!occupied_places_.count(location)) unoccupied_places_.insert(location);
+                }
             }
         } else if (current_) {
             const auto i = index_.at(*current_);
@@ -178,7 +206,14 @@ public:
     }
     bool install(WeightedGraph&&) = delete;
     bool install(const WeightedGraph&&) = delete;
-    const Decision& next() {
+    // A supplied snapshot replaces legacy place exploration, including when empty.
+    void observation_targets(std::unordered_set<NodeId> ids) {
+        observation_mode_=true;
+        targets_=std::move(ids);
+        route_.clear(); cursor_=0; coverage_valid_=false;
+        if (pending_) request_cancel();
+    }
+    const Decision& next(bool budget_exhausted=false) {
         if (pending_) {
             if (cancel_requested_) request_cancel();
             else { decision_ = {}; decision_.status = Status::WAIT_EXECUTION; }
@@ -187,18 +222,20 @@ public:
         if (!graph_) return decision_;
         if (!current_) return stop(Status::WAIT_GRAPH);
         if (graph_->verified_complete_revision == revision_) return stop(Status::COMPLETE);
+        if (budget_exhausted) return stop(Status::BUDGET);
         if (cursor_ == route_.size()) {
-            if (!candidates_) return stop(Status::UNRESOLVED);
+            if (observation_mode_ ? (targets_.empty() || targets_.count(*current_)) : unoccupied_places_.empty()) return stop(Status::UNRESOLVED);
             if (!select_route()) return stop(overflow_ ? Status::COST_OVERFLOW : Status::NO_REACHABLE_TARGET);
         }
         if (ticket_ == std::numeric_limits<std::uint64_t>::max()) return stop(Status::INVALID_INPUT);
         const auto& first = route_[cursor_]; const auto& edge = at(first);
         pending_ = Traversal{revision_, edge.id, edge.edge_revision, graph_->nodes[first.from].id, edge.to, edge.weight};
+        pending_place_ = place(graph_->nodes[first.to].pose);
         decision_ = {}; decision_.command.emplace(); auto& cmd = *decision_.command;
         cmd.graph_id = graph_id_; cmd.execution_id = ++ticket_;
         cmd.movements.reserve(route_.size() - cursor_);
         for (std::size_t i = cursor_; i < route_.size(); ++i) {
-            const auto& e = at(route_[i]); cmd.movements.push_back({e.id, e.edge_revision});
+            M4_OP(route_refs); const auto& e = at(route_[i]); cmd.movements.push_back({e.id, e.edge_revision});
         }
         decision_.status = Status::MOVE;
         return decision_;
@@ -215,6 +252,46 @@ public:
         return count;
     }
 private:
+#ifdef M4_COUNT_OPS
+    OperationCounts ops_;
+#endif
+    // A location is not a heading. Exact coordinates and mode preserve distinct
+    // positions and flight states; no distance tolerance or pose merging.
+    struct Place {
+        double x, y, z; Mobility mode;
+        bool operator==(const Place& o) const { return x==o.x && y==o.y && z==o.z && mode==o.mode; }
+    };
+    struct PlaceHash {
+        std::size_t operator()(const Place& p) const {
+            std::size_t h=0;
+            for (double v : {p.x,p.y,p.z,static_cast<double>(p.mode)})
+                h ^= std::hash<double>{}(v)+std::size_t(0x9e3779b9)+(h<<6)+(h>>2);
+            return h;
+        }
+    };
+    static Place place(const Pose& p) { return {p.x_m,p.y_m,p.z_m,p.mobility_mode}; }
+    std::unordered_set<Place,PlaceHash> occupied_places_, unoccupied_places_;
+    bool split_places_ = false;
+    void occupy(const Place& p, NodeId id) {
+        M4_OP(place_updates);
+        if (!occupied_places_.insert(p).second) return;
+        unoccupied_places_.erase(p);
+        if (coverage_valid_ && !observation_mode_) {
+            // An alias in another component can change the downstream score.
+            const int c = component_[index_.at(id)];
+            if (split_places_ || c < 0) coverage_valid_ = false;
+            else --remaining_[c];
+        }
+    }
+    Place pending_place_{};
+    bool observation_mode_=false;
+    std::unordered_set<NodeId> targets_;
+    bool target(int v) {
+        M4_OP(target_checks);
+        if (observation_mode_) return targets_.count(graph_->nodes[v].id);
+        if (!visited_[v]) M4_OP(place_lookups);
+        return !visited_[v] && !occupied_places_.count(place(graph_->nodes[v].pose));
+    }
     struct Step { int from, to; std::size_t slot; };
     struct Label { std::uint64_t epoch = 0; Weight cost; std::size_t slot; int parent, next; };
     const WeightedGraph* graph_ = nullptr;
@@ -244,11 +321,6 @@ private:
     void mark_visited(int v) {
         if (visited_[v]) return;
         visited_[v] = true; --candidates_;
-        if (coverage_valid_) {
-            const int c = component_[v];
-            if (c >= 0) --remaining_[c];
-            else coverage_valid_ = false;
-        }
     }
     static std::optional<Weight> add(Weight a, Weight b) {
         if (std::min(a,b) > std::numeric_limits<Weight>::max() - std::max(a,b)) return std::nullopt;
@@ -287,11 +359,13 @@ private:
         if (g.nodes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
         index_.clear(); index_.reserve(g.nodes.size());
         for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+            M4_OP(node_validation);
             const auto& n = g.nodes[i];
             if (!valid_pose(n.pose) || !index_.emplace(n.id, static_cast<int>(i)).second) return false;
         }
         std::unordered_set<EdgeId> ids;
         for (const auto& n : g.nodes) for (const auto& e : n.outgoing) {
+            M4_OP(edge_validation);
             if (!index_.count(e.to) || !ids.insert(e.id).second || !std::isfinite(e.weight) || e.weight < 0 ||
                 !valid_primitive(e.primitive)) return false;
         }
@@ -322,18 +396,20 @@ private:
     // No reverse edges, geometry, or new movements are generated.
     void analyze_coverage(int source) {
         const auto n = graph_->nodes.size();
+        std::unordered_map<Place,int,PlaceHash> owners;
+        split_places_ = false;
         component_.assign(n, -1); remaining_.clear(); downstream_.clear(); score_.clear();
         std::vector<int> number(n, -1), low(n), active;
         struct Frame { int u; std::size_t next; };
         std::vector<Frame> dfs;
         int seq = 0;
-        auto push = [&](int v) { number[v] = low[v] = seq++; active.push_back(v); dfs.push_back({v,0}); };
+        auto push = [&](int v) { M4_OP(scc_vertices); number[v] = low[v] = seq++; active.push_back(v); dfs.push_back({v,0}); };
         push(source);
         while (!dfs.empty()) {
             auto& f = dfs.back(); const int u = f.u;
             const auto& row = graph_->nodes[u].outgoing;
             if (f.next < row.size()) {
-                const auto& e = row[f.next++]; if (is_failed(e)) continue;
+                M4_OP(scc_edges); const auto& e = row[f.next++]; if (is_failed(e)) continue;
                 const int v = index_.at(e.to);
                 if (number[v] < 0) push(v);
                 else if (component_[v] < 0) low[u] = std::min(low[u],number[v]);
@@ -345,10 +421,16 @@ private:
                 while (active[begin] != u) --begin;
                 int count = 0, best = 0;
                 for (std::size_t j=begin;j<active.size();++j) {
-                    const int v=active[j]; component_[v]=c; if (!visited_[v]) ++count;
+                    const int v=active[j]; component_[v]=c; if (!target(v)) continue;
+                    if (observation_mode_) { ++count; continue; }
+                    auto entry = owners.emplace(place(graph_->nodes[v].pose),c);
+                    if (!entry.second && entry.first->second==c) continue;
+                    if (!entry.second) { split_places_=true; entry.first->second=c; }
+                    ++count;
                 }
                 for (std::size_t j=begin;j<active.size();++j)
                     for (const auto& e:graph_->nodes[active[j]].outgoing) {
+                        M4_OP(scc_edges);
                         if (is_failed(e)) continue;
                         const int t=component_[index_.at(e.to)];
                         if (t!=c) best=std::max(best,score_[t]);
@@ -370,40 +452,43 @@ private:
     // A direct reverse edge proves returnability without a graph-wide scan.
     // If every edge of the selected route is reversible, no reachable candidate
     // can be lost by following it. Otherwise analyze only once per valid view.
-    bool known_reversible() const {
+    bool known_reversible() {
         for (const auto& s : route_) {
             const NodeId from = graph_->nodes[s.from].id;
             bool reverse = false;
-            for (const auto& e : graph_->nodes[s.to].outgoing)
+            for (const auto& e : graph_->nodes[s.to].outgoing) {
+                M4_OP(reverse_edge_inspections);
                 if (e.to == from && !is_failed(e)) { reverse = true; break; }
+            }
             if (!reverse) return false;
         }
         return true;
     }
     bool select_route() {
         if (!choose_route()) return false;
-        if (coverage_valid_ || candidates_ == 1 || known_reversible()) return true;
+        if (coverage_valid_ || (observation_mode_ ? targets_.size() : unoccupied_places_.size()) == 1 || known_reversible()) return true;
         analyze_coverage(index_.at(*current_));
         for (const auto& s : route_) if (!preserves_coverage(s.from,s.to)) return choose_route();
         return true;
     }
     // Hybrid 1.0 on eligible edges: direct minimum, otherwise bounded FIFO correction.
     bool choose_route() {
+        M4_OP(route_choices);
         overflow_ = false;
         const int u = index_.at(*current_);
         const auto& row = graph_->nodes[u].outgoing;
         Weight min_w = std::numeric_limits<Weight>::infinity();
         Step local{u, -1, 0};
         for (std::size_t i = 0; i < row.size(); ++i) {
-            const auto& e = row[i]; if (is_failed(e)) continue;
+            M4_OP(direct_edge_inspections); const auto& e = row[i]; if (is_failed(e)) continue;
             const int v = index_.at(e.to);
             if (coverage_valid_ && !preserves_coverage(u,v)) continue;
             min_w = std::min(min_w, e.weight);
-            if (!visited_[v] && (local.to < 0 || e.weight < at(local).weight ||
+            if (target(v) && (local.to < 0 || e.weight < at(local).weight ||
                 (e.weight == at(local).weight && lower_id(v, local.to)))) local = {u, v, i};
         }
         if (local.to >= 0 && at(local).weight == min_w) {
-            route_.assign(1, local);
+            M4_OP(route_extraction); route_.assign(1, local);
         } else {
             if (!std::isfinite(min_w)) return false;
             const Weight cap = local.to < 0 ? std::numeric_limits<Weight>::max() : at(local).weight;
@@ -416,7 +501,7 @@ private:
                 if (route_.size() >= graph_->nodes.size() || label.parent < 0) {
                     route_.clear(); return false;
                 }
-                route_.push_back({label.parent, v, label.slot}); v = label.parent;
+                M4_OP(route_extraction); route_.push_back({label.parent, v, label.slot}); v = label.parent;
             }
             std::reverse(route_.begin(), route_.end());
         }
@@ -424,6 +509,7 @@ private:
         return true;
     }
     int search(int source, Weight cap) {
+        M4_OP(search_calls);
         if (labels_.size() < graph_->nodes.size()) labels_.resize(graph_->nodes.size());
         if (epoch_ == std::numeric_limits<std::uint64_t>::max()) {
             for (auto& l : labels_) l.epoch = 0;
@@ -437,7 +523,7 @@ private:
             head = here.next; if (head < 0) tail = -1; here.next = -1;
             const auto& row = graph_->nodes[u].outgoing;
             for (std::size_t i = 0; i < row.size(); ++i) {
-                const auto& e = row[i]; if (is_failed(e)) continue;
+                M4_OP(search_edge_inspections); const auto& e = row[i]; if (is_failed(e)) continue;
                 const int v = index_.at(e.to);
                 if (coverage_valid_ && !preserves_coverage(u,v)) continue;
                 const auto sum = add(here.cost, e.weight);
@@ -445,8 +531,8 @@ private:
                 const Weight cost = *sum; auto& label = labels_[v];
                 if (cost > cap || (label.epoch == epoch_ && cost >= label.cost)) continue;
                 if (label.epoch != epoch_) label.next = -1;
-                label.epoch = epoch_; label.cost = cost; label.parent = u; label.slot = i;
-                if (!visited_[v]) {
+                M4_OP(relaxations); label.epoch = epoch_; label.cost = cost; label.parent = u; label.slot = i;
+                if (target(v)) {
                     if (best < 0 || cost < labels_[best].cost ||
                         (cost == labels_[best].cost && lower_id(v, best))) best = v;
                 } else if (label.next < 0 && tail != v) {
@@ -468,4 +554,5 @@ private:
         return best;
     }
 };
+#undef M4_OP
 } // namespace m4

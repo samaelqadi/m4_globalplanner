@@ -85,4 +85,108 @@ void lost_return(){Planner p;auto g=graph({1,2,3,4});g.nodes[0].outgoing={edge(1
 void failure_rebuild(){Planner p;auto g=graph({1,2,3,4});g.nodes[0].outgoing={edge(1,2,1),edge(2,3,2)};g.nodes[1].outgoing={edge(3,1,1)};g.nodes[2].outgoing={edge(4,4,2)};CHECK(p.install(g));auto c=issue(p);CHECK(c.movements.front().edge_id==1);settle(p,g,c,1,Execution::FAILED);c=issue(p);CHECK(c.movements.front().edge_id==2);}
 void no_unnecessary_return(){Planner p;auto g=graph({1,2,3});g.nodes[0].outgoing={edge(1,2,1)};g.nodes[1].outgoing={edge(2,1,1)};CHECK(p.install(g));auto c=issue(p);settle(p,g,c,2);CHECK(p.next().status==Status::NO_REACHABLE_TARGET);CHECK(p.history().size()==1);}
 void large_sparse(){Planner p;auto g=graph({});g.state.confirmed_current_node_id=0;for(int i=0;i<100000;++i){auto n=node(NodeId(i)*100);if(i+1<100000)n.outgoing.push_back(edge(i+1,NodeId(i+1)*100,.25));g.nodes.push_back(std::move(n));}CHECK(p.install(g));for(int i=1;i<100000;++i){auto c=issue(p);settle(p,g,c,NodeId(i)*100);}CHECK(p.next().status==Status::UNRESOLVED&&p.history().size()==99999);}
-int main(){for(auto t:{std::pair{"primitives_ids",primitives_and_ids},std::pair{"zero_cycles",zero_cycles},std::pair{"revisions",revisions},std::pair{"cancellation_anchor",cancellation_and_reanchor},std::pair{"changed_edge_failure",changed_edge_and_failure},std::pair{"reset_fence",reset_fence},std::pair{"confirmation",confirmation_integrity},std::pair{"validation_overflow",validation_overflow},std::pair{"trap",trap},std::pair{"complex_trap",complex_trap},std::pair{"lost_return",lost_return},std::pair{"failure_rebuild",failure_rebuild},std::pair{"randomized",randomized},std::pair{"no_unnecessary_return",no_unnecessary_return},std::pair{"large_sparse",large_sparse}}){try{t.second();std::cout<<t.first<<",PASS\n";}catch(const std::exception&e){std::cerr<<t.first<<",FAIL,"<<e.what()<<'\n';return 1;}}}
+
+// A heading is a state, not a separate physical destination. Keep it reachable
+// and unvisited until acknowledged; use it if it opens a new route or view.
+void heading_exploration(){
+    {
+        Planner p; auto g=graph({1,2,3});
+        g.nodes[1].pose=g.nodes[0].pose;g.nodes[1].pose.yaw_rad=1;
+        g.nodes[0].outgoing={edge(1,2,.01,Primitive::ROTATE),edge(2,3,1)};
+        g.nodes[1].outgoing={edge(3,1,.01,Primitive::ROTATE)};
+        g.nodes[2].outgoing={edge(4,1,1,Primitive::CRAWL_BACKWARD)};
+        CHECK(p.install(g));auto c=issue(p);CHECK(c.movements.front().edge_id==2);
+        settle(p,g,c,3);CHECK(!p.was_visited(2));
+        // No useful target: no return trip to sweep heading aliases.
+        CHECK(p.next().status==Status::UNRESOLVED);
+    }
+    {
+        Planner p;auto g=graph({1,2,3,4});
+        g.nodes[1].pose=g.nodes[0].pose;g.nodes[1].pose.yaw_rad=1;
+        g.nodes[0].outgoing={edge(1,2,.1,Primitive::ROTATE),edge(2,4,4)};
+        g.nodes[1].outgoing={edge(3,3,.2),edge(4,1,.1,Primitive::ROTATE)};
+        g.nodes[2].outgoing={edge(5,1,1)};g.nodes[3].outgoing={edge(6,1,4)};
+        CHECK(p.install(g));auto c=issue(p);
+        CHECK(c.movements.size()==2&&c.movements[0].edge_id==1&&c.movements[1].edge_id==3);
+        settle(p,g,c,1,Execution::FAILED);CHECK(!p.was_visited(2)&&p.history().empty());
+        c=issue(p);CHECK(c.movements.front().edge_id==2);settle(p,g,c,4);
+        CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
+    }
+    {
+        Planner p;auto g=graph({1,2,3});
+        g.nodes[1].pose=g.nodes[0].pose;g.nodes[1].pose.yaw_rad=1;
+        g.nodes[0].outgoing={edge(1,2,.01,Primitive::ROTATE),edge(2,3,1)};
+        g.nodes[1].outgoing={edge(3,1,.01,Primitive::ROTATE)};
+        g.nodes[2].outgoing={edge(4,1,1)};
+        CHECK(p.install(g));auto c=issue(p);settle(p,g,c,3);
+        g.verified_complete_revision=g.graph_version;CHECK(p.install(g));
+        CHECK(p.next().status==Status::COMPLETE&&!p.was_visited(2));
+        // Fresh graph, same XYZ heading aliases remain deferred; new position first.
+        auto h=g;h.graph_version=2;h.verified_complete_revision.reset();
+        h.nodes.push_back(node(4));h.nodes[2].outgoing.push_back(edge(5,4,2));
+        h.nodes[3].outgoing={edge(6,3,2)};CHECK(p.install(h));c=issue(p);
+        CHECK(c.movements.front().edge_id==5);
+    }
+    {
+        Planner p;auto g=graph({1,2,3});
+        g.nodes[1].pose=g.nodes[0].pose;g.nodes[1].pose.yaw_rad=1;
+        g.nodes[0].outgoing={edge(1,2,.1,Primitive::ROTATE),edge(2,3,1)};
+        g.nodes[1].outgoing={edge(3,1,.1,Primitive::ROTATE)};
+        CHECK(p.install(g));auto c=issue(p);CHECK(c.movements.front().edge_id==2);
+        settle(p,g,c,3);CHECK(p.next().status==Status::UNRESOLVED);
+    }
+}
+
+// Mixed-heading random graphs: reversible cases have an independent shortest
+// target oracle. In all cases check reachability at termination and spatial progress.
+void randomized_headings(){
+    std::mt19937_64 rng(433455ULL ^ 0x7cb41d291ULL);
+    std::size_t choices=0, steps=0;
+    for(int trial=0;trial<400;++trial){
+        const int n=4+int(rng()%6), groups=2+int(rng()%3);
+        const bool reversible=trial<200;
+        auto g=graph({});g.state.confirmed_current_node_id=0;
+        std::vector<int> loc(n);
+        for(int i=0;i<n;++i){loc[i]=i<groups?i:int(rng()%groups);auto v=node(i);v.pose.x_m=loc[i];v.pose.yaw_rad=.1*i;g.nodes.push_back(v);}
+        EdgeId id=1;
+        for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
+            auto kind=loc[i]==loc[j]?Primitive::ROTATE:Primitive::CRAWL_FORWARD;
+            if(reversible){if(j==i+1||rng()%3==0){g.nodes[i].outgoing.push_back(edge(id++,j,.25+double(rng()%20)/4,kind));g.nodes[j].outgoing.push_back(edge(id++,i,.25+double(rng()%20)/4,kind));}}
+            else {if(rng()%3==0)g.nodes[i].outgoing.push_back(edge(id++,j,.25+double(rng()%20)/4,kind));if(rng()%3==0)g.nodes[j].outgoing.push_back(edge(id++,i,.25+double(rng()%20)/4,kind));}
+        }
+        Planner p;CHECK(p.install(g));unsigned mask=1;
+        for(int round=0;round<n*n;++round){
+            const int u0=int(*g.state.confirmed_current_node_id);auto d=p.next();
+            std::vector<bool> occupied(groups,false);
+            for(int i=0;i<n;++i)if(mask&(1u<<i))occupied[loc[i]]=true;
+            const double inf=std::numeric_limits<double>::infinity();std::vector<double> dist(n,inf);dist[u0]=0;
+            for(int pass=0;pass<n;++pass)for(int i=0;i<n;++i)for(auto& e:g.nodes[i].outgoing)dist[e.to]=std::min(dist[e.to],dist[i]+e.weight);
+            double best=inf;for(int i=0;i<n;++i)if(!occupied[loc[i]])best=std::min(best,dist[i]);
+            if(d.status!=Status::MOVE){
+                CHECK(d.status==Status::UNRESOLVED||d.status==Status::NO_REACHABLE_TARGET);
+                CHECK(best==inf);break;
+            }
+            auto c=*d.command;double actual=0.;int u=u0;
+            for(auto ref:c.movements){CHECK(occupied[loc[u]]);auto& e=lookup(g,u,ref);actual+=e.weight;u=int(e.to);}
+            CHECK(!occupied[loc[u]]);if(reversible)CHECK(actual==best);
+            ++choices;
+            while(true){bool last=c.movements.size()==1;int v=int(lookup(g,*g.state.confirmed_current_node_id,c.movements.front()).to);settle(p,g,c,v);mask|=1u<<v;++steps;if(last)break;c=issue(p);}
+            CHECK(round+1<n*n);
+        }
+    }
+    std::cout<<"randomized_heading_graphs=400, reversible=200, directed=200, choices="<<choices<<", confirmed_steps="<<steps<<'\n';
+}
+void observation_mode(){
+    auto g=graph({1,2,3});Planner p;
+    g.nodes[0].outgoing={edge(10,2,1),edge(11,3,2)};
+    g.nodes[1].outgoing={edge(12,1,1)};
+    CHECK(p.install(g));
+    p.observation_targets({3});auto c=issue(p);
+    CHECK(c.movements.front().edge_id==11);
+    p.observation_targets({});
+    CHECK(p.next().status==Status::CANCEL);
+    settle(p,g,c,1,Execution::CANCELLED);
+    CHECK(p.next().status==Status::UNRESOLVED);
+    p.observation_targets({3});CHECK(issue(p).movements.front().edge_id==11);
+}
+int main(){for(auto t:{std::pair{"observation_mode",observation_mode},std::pair{"heading_exploration",heading_exploration},std::pair{"randomized_headings",randomized_headings},std::pair{"primitives_ids",primitives_and_ids},std::pair{"zero_cycles",zero_cycles},std::pair{"revisions",revisions},std::pair{"cancellation_anchor",cancellation_and_reanchor},std::pair{"changed_edge_failure",changed_edge_and_failure},std::pair{"reset_fence",reset_fence},std::pair{"confirmation",confirmation_integrity},std::pair{"validation_overflow",validation_overflow},std::pair{"trap",trap},std::pair{"complex_trap",complex_trap},std::pair{"lost_return",lost_return},std::pair{"failure_rebuild",failure_rebuild},std::pair{"randomized",randomized},std::pair{"no_unnecessary_return",no_unnecessary_return},std::pair{"large_sparse",large_sparse}}){try{t.second();std::cout<<t.first<<",PASS\n";}catch(const std::exception&e){std::cerr<<t.first<<",FAIL,"<<e.what()<<'\n';return 1;}}}
