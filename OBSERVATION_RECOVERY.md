@@ -59,3 +59,5 @@ previous failure behavior. The native regression distinguishes these cases.
 ### Validation
 
 Three Python observation-routing tests and both native strict and AddressSanitizer/UndefinedBehaviorSanitizer campaigns passed. The native raw log is `validation/results/recovery_native_retest.txt`. The existing weighted directed routing and exploration algorithm remain in use. The new source-confirmed feedback rule has its own native regression.
+
+The final integrated Profile I maze stopped at NO_REACHABLE_TARGET, and an independent continuous observation oracle verified 1784/1784 reachable free cells with 291 certified unobservable. All 563 dispatched maneuvers were audited without safety failure. The integrated repository holds the actual execution traces and certificates in benchmark/maze_reachable_observation_acceptance.json and PROFILE_I_RECOVERY.md.
