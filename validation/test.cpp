@@ -204,7 +204,13 @@ void deferred_feedback() {
     settle(p,g,alternative,1,Execution::FAILED);
     CHECK(p.next().status==Status::NO_REACHABLE_TARGET);
     p.clear_deferred();
-    CHECK(!p.has_deferred() && issue(p).movements.front().edge_id==10);
+    CHECK(!p.has_deferred());
+    auto returned=issue(p);
+    CHECK(returned.movements.front().edge_id==10);
+    settle(p,g,returned,1,Execution::STOPPED_EARLY);
+    CHECK(p.has_deferred() && p.next().status==Status::NO_REACHABLE_TARGET);
+    p.clear_deferred();
+    CHECK(issue(p).movements.front().edge_id==10);
 }
 
 

@@ -1,0 +1,44 @@
+single_pass_coverage,PASS
+deferred_feedback,PASS
+observation_mode,PASS
+heading_exploration,PASS
+randomized_heading_graphs=400, reversible=200, directed=200, choices=697, confirmed_steps=856
+randomized_headings,PASS
+primitives_ids,PASS
+zero_cycles,PASS
+revisions,PASS
+cancellation_anchor,PASS
+changed_edge_failure,PASS
+reset_fence,PASS
+confirmation,PASS
+validation_overflow,PASS
+trap,PASS
+complex_trap,PASS
+lost_return,PASS
+failure_rebuild,PASS
+randomized_graphs=2500, exact_state_space_cases=500, fresh_decisions=18708
+randomized,PASS
+no_unnecessary_return,PASS
+large_sparse,PASS
+single_pass_coverage,PASS
+deferred_feedback,PASS
+observation_mode,PASS
+heading_exploration,PASS
+randomized_heading_graphs=400, reversible=200, directed=200, choices=697, confirmed_steps=856
+randomized_headings,PASS
+primitives_ids,PASS
+zero_cycles,PASS
+revisions,PASS
+cancellation_anchor,PASS
+changed_edge_failure,PASS
+reset_fence,PASS
+confirmation,PASS
+validation_overflow,PASS
+trap,PASS
+complex_trap,PASS
+lost_return,PASS
+failure_rebuild,PASS
+randomized_graphs=2500, exact_state_space_cases=500, fresh_decisions=18708
+randomized,PASS
+no_unnecessary_return,PASS
+large_sparse,PASS
